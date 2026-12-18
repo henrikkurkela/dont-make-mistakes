@@ -447,10 +447,148 @@ static bool containsLineBreak(const std::string &value)
     return value.find('\r') != std::string::npos || value.find('\n') != std::string::npos;
 }
 
+static bool resolveToolPath(const std::string &input, std::string &fullPath, std::string &error)
+{
+    if (input.empty()) {
+        error = "Path is required.";
+        return false;
+    }
+    if (input[0] == '/' || input[0] == '\\' || input.find(':') != std::string::npos) {
+        error = "Use a relative path inside the harness directory.";
+        return false;
+    }
+    std::string normalized = input;
+    for (size_t i = 0; i < normalized.size(); ++i) {
+        if (normalized[i] == '/') {
+            normalized[i] = '\\';
+        }
+    }
+    size_t segmentStart = 0;
+    while (segmentStart <= normalized.size()) {
+        size_t slash = normalized.find('\\', segmentStart);
+        std::string segment = slash == std::string::npos ? normalized.substr(segmentStart) :
+                              normalized.substr(segmentStart, slash - segmentStart);
+        if (segment == "..") {
+            error = "Parent paths are not allowed.";
+            return false;
+        }
+        if (slash == std::string::npos) {
+            break;
+        }
+        segmentStart = slash + 1;
+    }
+    size_t lastSlash = normalized.find_last_of('\\');
+    std::string base = lowerCopy(lastSlash == std::string::npos ? normalized : normalized.substr(lastSlash + 1));
+    if (base == "config.txt" || base == "agents.md") {
+        error = "Local config files cannot be accessed by file tools.";
+        return false;
+    }
+    char currentDirectory[1024];
+    DWORD length = GetCurrentDirectoryA((DWORD)sizeof(currentDirectory), currentDirectory);
+    if (length == 0 || length >= sizeof(currentDirectory)) {
+        error = "Could not determine the harness directory.";
+        return false;
+    }
+    fullPath = currentDirectory;
+    if (fullPath[fullPath.size() - 1] != '\\') {
+        fullPath += "\\";
+    }
+    fullPath += normalized;
+    return true;
+}
+
+static bool readToolFile(const std::string &fullPath, std::string &content, std::string &error)
+{
+    FILE *file = fopen(fullPath.c_str(), "rb");
+    if (file == NULL) {
+        error = "Could not open file.";
+        return false;
+    }
+    char buffer[4096];
+    content.clear();
+    for (;;) {
+        size_t count = fread(buffer, 1, sizeof(buffer), file);
+        if (count > 0) {
+            if (content.size() + count > 4 * 1024 * 1024) {
+                error = "File is too large.";
+                fclose(file);
+                return false;
+            }
+            content.append(buffer, count);
+        }
+        if (count < sizeof(buffer)) {
+            if (ferror(file)) {
+                error = "Could not read file.";
+                fclose(file);
+                return false;
+            }
+            break;
+        }
+    }
+    fclose(file);
+    return true;
+}
+
+static bool writeToolFile(const std::string &fullPath, const std::string &content, std::string &error)
+{
+    if (content.size() > 4 * 1024 * 1024) {
+        error = "File is too large.";
+        return false;
+    }
+    FILE *file = fopen(fullPath.c_str(), "wb");
+    if (file == NULL) {
+        error = "Could not open file for writing.";
+        return false;
+    }
+    size_t written = 0;
+    if (!content.empty()) {
+        written = fwrite(content.data(), 1, content.size(), file);
+    }
+    int closeResult = fclose(file);
+    if ((!content.empty() && written != content.size()) || closeResult != 0) {
+        error = "Could not write file.";
+        return false;
+    }
+    return true;
+}
+
+static bool editToolFile(const std::string &fullPath, const std::string &oldString,
+                         const std::string &newString, std::string &error)
+{
+    if (oldString.empty()) {
+        error = "old_string cannot be empty.";
+        return false;
+    }
+    std::string content;
+    if (!readToolFile(fullPath, content, error)) {
+        return false;
+    }
+    size_t first = content.find(oldString);
+    if (first == std::string::npos) {
+        error = "old_string was not found.";
+        return false;
+    }
+    if (content.find(oldString, first + oldString.size()) != std::string::npos) {
+        error = "old_string occurs more than once; make it more specific.";
+        return false;
+    }
+    content.replace(first, oldString.size(), newString);
+    return writeToolFile(fullPath, content, error);
+}
+
 struct ChatMessage
 {
     std::string role;
     std::string content;
+    std::string rawJson;
+    std::string toolCallId;
+};
+
+struct ToolCall
+{
+    std::string id;
+    std::string name;
+    std::string arguments;
 };
 
 static int hexDigitValue(char c)
@@ -607,27 +745,285 @@ static bool extractAssistantContent(const std::string &body, std::string &conten
     return parseJsonString(body, valuePosition, content);
 }
 
+static size_t findJsonField(const std::string &text, size_t start, size_t end, const std::string &field)
+{
+    if (end > text.size()) {
+        end = text.size();
+    }
+    size_t position = start;
+    while (position < end) {
+        if (text[position] == '"') {
+            std::string value;
+            size_t next = position;
+            if (!parseJsonString(text, next, value) || next > end) {
+                return std::string::npos;
+            }
+            if (value == field) {
+                size_t colon = next;
+                while (colon < end && isspace((unsigned char)text[colon])) {
+                    ++colon;
+                }
+                if (colon < end && text[colon] == ':') {
+                    size_t valuePosition = colon + 1;
+                    while (valuePosition < end && isspace((unsigned char)text[valuePosition])) {
+                        ++valuePosition;
+                    }
+                    return valuePosition;
+                }
+            }
+            position = next;
+        } else {
+            ++position;
+        }
+    }
+    return std::string::npos;
+}
+
+static size_t findJsonValueEnd(const std::string &text, size_t start)
+{
+    while (start < text.size() && isspace((unsigned char)text[start])) {
+        ++start;
+    }
+    if (start >= text.size()) {
+        return std::string::npos;
+    }
+    if (text[start] == '"') {
+        std::string value;
+        size_t position = start;
+        if (!parseJsonString(text, position, value)) {
+            return std::string::npos;
+        }
+        return position;
+    }
+    if (text[start] == '{' || text[start] == '[') {
+        char open = text[start];
+        char close = open == '{' ? '}' : ']';
+        int depth = 0;
+        bool inString = false;
+        bool escaped = false;
+        for (size_t i = start; i < text.size(); ++i) {
+            char c = text[i];
+            if (inString) {
+                if (escaped) {
+                    escaped = false;
+                } else if (c == '\\') {
+                    escaped = true;
+                } else if (c == '"') {
+                    inString = false;
+                }
+                continue;
+            }
+            if (c == '"') {
+                inString = true;
+            } else if (c == open) {
+                ++depth;
+            } else if (c == close) {
+                --depth;
+                if (depth == 0) {
+                    return i + 1;
+                }
+            }
+        }
+        return std::string::npos;
+    }
+    size_t position = start;
+    while (position < text.size() && text[position] != ',' && text[position] != '}' &&
+           text[position] != ']' && !isspace((unsigned char)text[position])) {
+        ++position;
+    }
+    return position;
+}
+
+static bool extractJsonStringField(const std::string &text, const std::string &field, std::string &value)
+{
+    size_t valuePosition = findJsonField(text, 0, text.size(), field);
+    if (valuePosition == std::string::npos) {
+        return false;
+    }
+    size_t position = valuePosition;
+    return parseJsonString(text, position, value);
+}
+
+static bool extractToolCalls(const std::string &body, std::vector<ToolCall> &calls, std::string &rawMessage)
+{
+    calls.clear();
+    rawMessage.clear();
+    size_t choicesPosition = body.find("\"choices\"");
+    if (choicesPosition == std::string::npos) {
+        return false;
+    }
+    size_t messagePosition = findJsonField(body, choicesPosition + 9, body.size(), "message");
+    if (messagePosition == std::string::npos) {
+        return false;
+    }
+    size_t messageEnd = findJsonValueEnd(body, messagePosition);
+    if (messageEnd == std::string::npos) {
+        return false;
+    }
+    rawMessage = body.substr(messagePosition, messageEnd - messagePosition);
+    size_t toolCallsPosition = findJsonField(rawMessage, 0, rawMessage.size(), "tool_calls");
+    if (toolCallsPosition == std::string::npos) {
+        rawMessage.clear();
+        return false;
+    }
+    if (rawMessage[toolCallsPosition] != '[') {
+        return false;
+    }
+    size_t arrayEnd = findJsonValueEnd(rawMessage, toolCallsPosition);
+    if (arrayEnd == std::string::npos) {
+        return false;
+    }
+    size_t position = toolCallsPosition + 1;
+    while (position < arrayEnd) {
+        while (position < arrayEnd &&
+               (isspace((unsigned char)rawMessage[position]) || rawMessage[position] == ',')) {
+            ++position;
+        }
+        if (position >= arrayEnd || rawMessage[position] != '{') {
+            break;
+        }
+        size_t callEnd = findJsonValueEnd(rawMessage, position);
+        if (callEnd == std::string::npos || callEnd > arrayEnd) {
+            return false;
+        }
+        std::string callText = rawMessage.substr(position, callEnd - position);
+        ToolCall call;
+        if (!extractJsonStringField(callText, "id", call.id)) {
+            call.id.clear();
+        }
+        size_t functionPosition = findJsonField(callText, 0, callText.size(), "function");
+        if (functionPosition == std::string::npos) {
+            return false;
+        }
+        size_t functionEnd = findJsonValueEnd(callText, functionPosition);
+        if (functionEnd == std::string::npos) {
+            return false;
+        }
+        std::string functionText = callText.substr(functionPosition, functionEnd - functionPosition);
+        if (!extractJsonStringField(functionText, "name", call.name)) {
+            return false;
+        }
+        size_t argumentsPosition = findJsonField(functionText, 0, functionText.size(), "arguments");
+        if (argumentsPosition == std::string::npos) {
+            return false;
+        }
+        if (functionText[argumentsPosition] == '"') {
+            size_t argumentEnd = argumentsPosition;
+            if (!parseJsonString(functionText, argumentEnd, call.arguments)) {
+                return false;
+            }
+        } else {
+            size_t argumentEnd = findJsonValueEnd(functionText, argumentsPosition);
+            if (argumentEnd == std::string::npos) {
+                return false;
+            }
+            call.arguments = functionText.substr(argumentsPosition, argumentEnd - argumentsPosition);
+        }
+        calls.push_back(call);
+        position = callEnd;
+    }
+    if (calls.empty()) {
+        rawMessage.clear();
+        return false;
+    }
+    return true;
+}
+
+static bool toolArgumentString(const std::string &arguments, const std::string &name, std::string &value)
+{
+    size_t position = findJsonField(arguments, 0, arguments.size(), name);
+    if (position == std::string::npos) {
+        return false;
+    }
+    return parseJsonString(arguments, position, value);
+}
+
+static bool executeFileTool(const ToolCall &call, std::string &result, std::string &error)
+{
+    std::string path;
+    if (!toolArgumentString(call.arguments, "path", path)) {
+        error = "Missing path argument.";
+        return false;
+    }
+    std::string fullPath;
+    if (!resolveToolPath(path, fullPath, error)) {
+        return false;
+    }
+    if (call.name == "read_file") {
+        std::string content;
+        if (!readToolFile(fullPath, content, error)) {
+            return false;
+        }
+        result = content.empty() ? "(empty file)" : content;
+        return true;
+    }
+    if (call.name == "edit_file") {
+        std::string oldString;
+        std::string newString;
+        if (!toolArgumentString(call.arguments, "old_string", oldString) ||
+            !toolArgumentString(call.arguments, "new_string", newString)) {
+            error = "edit_file requires old_string and new_string.";
+            return false;
+        }
+        if (!editToolFile(fullPath, oldString, newString, error)) {
+            return false;
+        }
+        result = "Updated ";
+        result += path;
+        result += ".";
+        return true;
+    }
+    error = "Unknown tool: ";
+    error += call.name;
+    return false;
+}
+
+static std::string toolDefinitionsJson()
+{
+    std::string tools = "[";
+    tools += "{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read a text file in the harness directory.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}";
+    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"description\":\"Replace one exact text occurrence in a file.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_string\":{\"type\":\"string\"},\"new_string\":{\"type\":\"string\"}},\"required\":[\"path\",\"old_string\",\"new_string\"]}}}";
+    tools += "]";
+    return tools;
+}
+
 static std::string buildRequestJson(const std::string &model, const std::string &systemPrompt,
-                                    const std::vector<ChatMessage> &history, const std::string &prompt)
+                                    const std::vector<ChatMessage> &messages)
 {
     std::string json = "{\"model\":\"";
     json += jsonEscape(model);
     json += "\",\"messages\":[";
+    bool first = true;
     if (!systemPrompt.empty()) {
         json += "{\"role\":\"system\",\"content\":\"";
         json += jsonEscape(systemPrompt);
-        json += "\"},";
+        json += "\"}";
+        first = false;
     }
-    for (size_t i = 0; i < history.size(); ++i) {
-        json += "{\"role\":\"";
-        json += jsonEscape(history[i].role);
-        json += "\",\"content\":\"";
-        json += jsonEscape(history[i].content);
-        json += "\"},";
+    for (size_t i = 0; i < messages.size(); ++i) {
+        if (!first) {
+            json += ",";
+        }
+        if (!messages[i].rawJson.empty()) {
+            json += messages[i].rawJson;
+        } else if (messages[i].role == "tool") {
+            json += "{\"role\":\"tool\",\"tool_call_id\":\"";
+            json += jsonEscape(messages[i].toolCallId);
+            json += "\",\"content\":\"";
+            json += jsonEscape(messages[i].content);
+            json += "\"}";
+        } else {
+            json += "{\"role\":\"";
+            json += jsonEscape(messages[i].role);
+            json += "\",\"content\":\"";
+            json += jsonEscape(messages[i].content);
+            json += "\"}";
+        }
+        first = false;
     }
-    json += "{\"role\":\"user\",\"content\":\"";
-    json += jsonEscape(prompt);
-    json += "\"}],\"stream\":false}";
+    json += "],\"tools\":";
+    json += toolDefinitionsJson();
+    json += ",\"tool_choice\":\"auto\",\"stream\":false}";
     return json;
 }
 
@@ -638,12 +1034,10 @@ static std::string makeSocketError(const char *operation, int errorCode)
     return std::string(text);
 }
 
-static bool performRequest(const std::string &host, int port, const std::string &path,
-                           const std::string &apiKey, const std::string &model,
-                           const std::string &systemPrompt, const std::vector<ChatMessage> &history,
-                           const std::string &prompt, std::string &responseBody, int &status, std::string &error)
+static bool performRequestJson(const std::string &host, int port, const std::string &path,
+                               const std::string &apiKey, const std::string &json,
+                               std::string &responseBody, int &status, std::string &error)
 {
-    std::string json = buildRequestJson(model, systemPrompt, history, prompt);
     char portText[16];
     char contentLength[32];
     sprintf(portText, "%d", port);
@@ -719,46 +1113,75 @@ static bool chatTurn(const std::string &host, int port, const std::string &path,
                      const std::string &systemPrompt, std::vector<ChatMessage> &history,
                      const std::string &prompt, std::string &error)
 {
-    std::string body;
-    int status = 0;
-    if (!performRequest(host, port, path, apiKey, model, systemPrompt, history, prompt, body, status, error)) {
-        return false;
-    }
-    if (status < 200 || status >= 300) {
-        if (!body.empty()) {
-            writeConsoleText(stderr, body);
-            fputc('\n', stderr);
-        }
-        char statusText[32];
-        sprintf(statusText, "%d", status);
-        error = "HTTP status ";
-        error += statusText;
-        error += ".";
-        return false;
-    }
-
-    std::string assistantContent;
-    if (!extractAssistantContent(body, assistantContent)) {
-        assistantContent = body;
-    }
-
+    std::vector<ChatMessage> messages = history;
     ChatMessage userMessage;
     userMessage.role = "user";
     userMessage.content = prompt;
-    history.push_back(userMessage);
-    ChatMessage assistantMessage;
-    assistantMessage.role = "assistant";
-    assistantMessage.content = assistantContent;
-    history.push_back(assistantMessage);
+    messages.push_back(userMessage);
 
-    if (!assistantContent.empty()) {
-        writeConsoleText(stdout, assistantContent);
-        if (assistantContent[assistantContent.size() - 1] != '\n') {
-            fputc('\n', stdout);
+    for (int round = 0; round < 8; ++round) {
+        std::string json = buildRequestJson(model, systemPrompt, messages);
+        std::string body;
+        int status = 0;
+        if (!performRequestJson(host, port, path, apiKey, json, body, status, error)) {
+            return false;
+        }
+        if (status < 200 || status >= 300) {
+            if (!body.empty()) {
+                writeConsoleText(stderr, body);
+                fputc('\n', stderr);
+            }
+            char statusText[32];
+            sprintf(statusText, "%d", status);
+            error = "HTTP status ";
+            error += statusText;
+            error += ".";
+            return false;
+        }
+
+        std::vector<ToolCall> calls;
+        std::string rawMessage;
+        if (!extractToolCalls(body, calls, rawMessage)) {
+            std::string assistantContent;
+            if (!extractAssistantContent(body, assistantContent)) {
+                assistantContent = body;
+            }
+            ChatMessage assistantMessage;
+            assistantMessage.role = "assistant";
+            assistantMessage.content = assistantContent;
+            messages.push_back(assistantMessage);
+            history = messages;
+            if (!assistantContent.empty()) {
+                writeConsoleText(stdout, assistantContent);
+                if (assistantContent[assistantContent.size() - 1] != '\n') {
+                    fputc('\n', stdout);
+                }
+            }
+            fflush(stdout);
+            return true;
+        }
+
+        ChatMessage assistantMessage;
+        assistantMessage.role = "assistant";
+        assistantMessage.rawJson = rawMessage;
+        messages.push_back(assistantMessage);
+        for (size_t i = 0; i < calls.size(); ++i) {
+            printf("[%s]\n", calls[i].name.c_str());
+            fflush(stdout);
+            std::string result;
+            std::string toolError;
+            if (!executeFileTool(calls[i], result, toolError)) {
+                result = toolError;
+            }
+            ChatMessage toolMessage;
+            toolMessage.role = "tool";
+            toolMessage.toolCallId = calls[i].id;
+            toolMessage.content = result;
+            messages.push_back(toolMessage);
         }
     }
-    fflush(stdout);
-    return true;
+    error = "Too many consecutive tool calls.";
+    return false;
 }
 
 static void readChatInput(std::string &input, bool &quit)
