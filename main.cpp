@@ -552,28 +552,116 @@ static bool writeToolFile(const std::string &fullPath, const std::string &conten
     return true;
 }
 
+static std::string normalizeLineBreaks(const std::string &input)
+{
+    std::string result;
+    for (size_t i = 0; i < input.size(); ++i) {
+        char c = input[i];
+        if (c == '\r') {
+            if (i + 1 < input.size() && input[i + 1] == '\n') {
+                ++i;
+            }
+            result += "\r\n";
+        } else if (c == '\n') {
+            result += "\r\n";
+        } else {
+            result += c;
+        }
+    }
+    return result;
+}
+
+static bool toolFileExists(const std::string &fullPath)
+{
+    return GetFileAttributesA(fullPath.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
 static bool editToolFile(const std::string &fullPath, const std::string &oldString,
                          const std::string &newString, std::string &error)
 {
-    if (oldString.empty()) {
-        error = "old_string cannot be empty.";
-        return false;
-    }
     std::string content;
     if (!readToolFile(fullPath, content, error)) {
         return false;
     }
-    size_t first = content.find(oldString);
+    std::string normalizedOld = normalizeLineBreaks(oldString);
+    std::string normalizedNew = normalizeLineBreaks(newString);
+    content = normalizeLineBreaks(content);
+    if (content.empty()) {
+        if (!normalizedOld.empty()) {
+            error = "old_string was not found in the empty file.";
+            return false;
+        }
+        return writeToolFile(fullPath, normalizedNew, error);
+    }
+    if (normalizedOld.empty()) {
+        error = "old_string cannot be empty unless the file is empty.";
+        return false;
+    }
+    size_t first = content.find(normalizedOld);
     if (first == std::string::npos) {
         error = "old_string was not found.";
         return false;
     }
-    if (content.find(oldString, first + oldString.size()) != std::string::npos) {
+    if (content.find(normalizedOld, first + normalizedOld.size()) != std::string::npos) {
         error = "old_string occurs more than once; make it more specific.";
         return false;
     }
-    content.replace(first, oldString.size(), newString);
+    content.replace(first, normalizedOld.size(), normalizedNew);
     return writeToolFile(fullPath, content, error);
+}
+
+static bool createToolFile(const std::string &fullPath, const std::string &content, std::string &error)
+{
+    if (toolFileExists(fullPath)) {
+        error = "File already exists; use edit_file.";
+        return false;
+    }
+    return writeToolFile(fullPath, normalizeLineBreaks(content), error);
+}
+
+static bool deleteToolFile(const std::string &fullPath, std::string &error)
+{
+    if (!DeleteFileA(fullPath.c_str())) {
+        error = "Could not delete file.";
+        return false;
+    }
+    return true;
+}
+
+static bool getOsVersionTool(std::string &result, std::string &error)
+{
+    OSVERSIONINFOA info;
+    memset(&info, 0, sizeof(info));
+    info.dwOSVersionInfoSize = sizeof(info);
+    if (!GetVersionExA(&info)) {
+        error = "Could not determine OS version.";
+        return false;
+    }
+    std::string version;
+    if (info.dwPlatformId == VER_PLATFORM_WIN32_WINDOWS) {
+        if (info.dwMajorVersion == 4 && info.dwMinorVersion == 0) {
+            version = "Windows 95";
+        } else if (info.dwMajorVersion == 4 && info.dwMinorVersion == 10) {
+            version = "Windows 98";
+        } else if (info.dwMajorVersion == 4 && info.dwMinorVersion == 90) {
+            version = "Windows Me";
+        } else {
+            version = "Windows 9x";
+        }
+    } else if (info.dwPlatformId == VER_PLATFORM_WIN32_NT) {
+        char number[64];
+        sprintf(number, "%lu.%lu", (unsigned long)info.dwMajorVersion, (unsigned long)info.dwMinorVersion);
+        version = "Windows NT ";
+        version += number;
+    } else {
+        version = "Unknown Windows version";
+    }
+    char build[64];
+    sprintf(build, " (build %lu)", (unsigned long)info.dwBuildNumber);
+    version += build;
+    version += ". Use CRLF (\\r\\n) for text file line breaks.";
+    result = version;
+    return true;
 }
 
 struct ChatMessage
@@ -938,8 +1026,11 @@ static bool toolArgumentString(const std::string &arguments, const std::string &
     return parseJsonString(arguments, position, value);
 }
 
-static bool executeFileTool(const ToolCall &call, std::string &result, std::string &error)
+static bool executeHarnessTool(const ToolCall &call, std::string &result, std::string &error)
 {
+    if (call.name == "get_os_version") {
+        return getOsVersionTool(result, error);
+    }
     std::string path;
     if (!toolArgumentString(call.arguments, "path", path)) {
         error = "Missing path argument.";
@@ -952,6 +1043,9 @@ static bool executeFileTool(const ToolCall &call, std::string &result, std::stri
     if (call.name == "read_file") {
         std::string content;
         if (!readToolFile(fullPath, content, error)) {
+            if (!toolFileExists(fullPath)) {
+                error = "File does not exist; use create_file.";
+            }
             return false;
         }
         result = content.empty() ? "(empty file)" : content;
@@ -966,9 +1060,38 @@ static bool executeFileTool(const ToolCall &call, std::string &result, std::stri
             return false;
         }
         if (!editToolFile(fullPath, oldString, newString, error)) {
+            if (!toolFileExists(fullPath)) {
+                error = "File does not exist; use create_file.";
+            }
             return false;
         }
         result = "Updated ";
+        result += path;
+        result += ".";
+        return true;
+    }
+    if (call.name == "create_file") {
+        std::string content;
+        if (!toolArgumentString(call.arguments, "content", content)) {
+            error = "create_file requires content.";
+            return false;
+        }
+        if (!createToolFile(fullPath, content, error)) {
+            return false;
+        }
+        result = "Created ";
+        result += path;
+        result += ".";
+        return true;
+    }
+    if (call.name == "delete_file") {
+        if (!deleteToolFile(fullPath, error)) {
+            if (!toolFileExists(fullPath)) {
+                error = "File does not exist.";
+            }
+            return false;
+        }
+        result = "Deleted ";
         result += path;
         result += ".";
         return true;
@@ -981,8 +1104,11 @@ static bool executeFileTool(const ToolCall &call, std::string &result, std::stri
 static std::string toolDefinitionsJson()
 {
     std::string tools = "[";
-    tools += "{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read a text file in the harness directory.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}";
-    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"description\":\"Replace one exact text occurrence in a file.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_string\":{\"type\":\"string\"},\"new_string\":{\"type\":\"string\"}},\"required\":[\"path\",\"old_string\",\"new_string\"]}}}";
+    tools += "{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read a text file using a path relative to the harness directory. config.txt and agents.md are blocked.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}";
+    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"description\":\"Replace exactly one occurrence of old_string in a text file. For an empty file, use an empty old_string and put initial content in new_string. Line breaks are normalized to CRLF.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_string\":{\"type\":\"string\"},\"new_string\":{\"type\":\"string\"}},\"required\":[\"path\",\"old_string\",\"new_string\"]}}}";
+    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"create_file\",\"description\":\"Create a new text file with the supplied content. Fails if the file already exists. Line breaks are normalized to CRLF.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}}";
+    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"delete_file\",\"description\":\"Delete a file using a path relative to the harness directory. Use carefully.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}";
+    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"get_os_version\",\"description\":\"Return the Windows version and guidance for text-file line endings. Call before editing files on legacy Windows.\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}";
     tools += "]";
     return tools;
 }
@@ -1170,7 +1296,7 @@ static bool chatTurn(const std::string &host, int port, const std::string &path,
             fflush(stdout);
             std::string result;
             std::string toolError;
-            if (!executeFileTool(calls[i], result, toolError)) {
+            if (!executeHarnessTool(calls[i], result, toolError)) {
                 result = toolError;
             }
             ChatMessage toolMessage;
