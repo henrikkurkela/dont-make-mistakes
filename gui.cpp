@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <shlobj.h>
 #include <winsock.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +17,8 @@
 #define GUI_ID_COMPACT 1005
 #define GUI_ID_STATS 1006
 #define GUI_ID_HELP 1007
+#define GUI_ID_WORKSPACE 1008
+#define GUI_ID_WORKSPACE_BROWSE 1009
 #define GUI_WM_OUTPUT (WM_APP + 1)
 #define GUI_WM_DONE (WM_APP + 2)
 
@@ -36,6 +39,9 @@ struct GuiState
     HWND compactButton;
     HWND statsButton;
     HWND helpButton;
+    HWND workspaceLabel;
+    HWND workspaceEdit;
+    HWND workspaceButton;
     HWND statusLabel;
     WNDPROC inputProc;
     std::string host;
@@ -44,6 +50,7 @@ struct GuiState
     std::string model;
     std::string apiKey;
     std::string systemPrompt;
+    std::string workspace;
     int maxToolRounds;
     int autoCompactContextLimit;
     std::vector<ChatMessage> history;
@@ -58,7 +65,8 @@ struct GuiState
 
     GuiState() : hwnd(NULL), historyEdit(NULL), inputEdit(NULL), sendButton(NULL),
                  clearButton(NULL), historyButton(NULL), compactButton(NULL),
-                 statsButton(NULL), helpButton(NULL), statusLabel(NULL), inputProc(NULL),
+                 statsButton(NULL), helpButton(NULL), workspaceLabel(NULL),
+                 workspaceEdit(NULL), workspaceButton(NULL), statusLabel(NULL), inputProc(NULL),
                  port(9931), maxToolRounds(32), autoCompactContextLimit(0),
                  inputHistoryIndex(0), busy(false), closeAfterWork(false)
     {
@@ -298,6 +306,65 @@ static void GuiShowError(HWND hwnd, const std::string &text)
     MessageBoxA(hwnd, ansi.c_str(), "Don't Make Mistakes", MB_OK | MB_ICONERROR);
 }
 
+static std::string GuiGetWorkspace(GuiState *state)
+{
+    int length = GetWindowTextLengthA(state->workspaceEdit);
+    if (length <= 0) {
+        return std::string();
+    }
+    std::vector<char> buffer((size_t)length + 1);
+    int copied = GetWindowTextA(state->workspaceEdit, &buffer[0], length + 1);
+    return std::string(&buffer[0], (size_t)copied);
+}
+
+static void GuiSetWorkspace(GuiState *state, const std::string &path)
+{
+    SetWindowTextA(state->workspaceEdit, path.c_str());
+}
+
+static bool GuiUpdateWorkspace(GuiState *state, std::string &error)
+{
+    std::string root;
+    if (!resolveWorkspaceDirectory(GuiGetWorkspace(state), root, error)) {
+        return false;
+    }
+    state->workspace = root;
+    GuiSetWorkspace(state, root);
+    return true;
+}
+
+static void GuiBrowseWorkspace(GuiState *state)
+{
+    char displayPath[MAX_PATH];
+    memset(displayPath, 0, sizeof(displayPath));
+    BROWSEINFOA browse;
+    memset(&browse, 0, sizeof(browse));
+    browse.hwndOwner = state->hwnd;
+    browse.pszDisplayName = displayPath;
+    browse.lpszTitle = "Select workspace directory";
+    browse.ulFlags = BIF_RETURNONLYFSDIRS | BIF_STATUSTEXT;
+    LPITEMIDLIST item = SHBrowseForFolderA(&browse);
+    if (item == NULL) {
+        return;
+    }
+    char selectedPath[MAX_PATH];
+    if (SHGetPathFromIDListA(item, selectedPath)) {
+        std::string error;
+        std::string root;
+        if (resolveWorkspaceDirectory(selectedPath, root, error)) {
+            state->workspace = root;
+            GuiSetWorkspace(state, root);
+        } else {
+            GuiShowError(state->hwnd, error);
+        }
+    }
+    IMalloc *shellMalloc = NULL;
+    if (SUCCEEDED(SHGetMalloc(&shellMalloc))) {
+        shellMalloc->Free(item);
+        shellMalloc->Release();
+    }
+}
+
 static void GuiSetBusy(GuiState *state, bool busy)
 {
     EnableWindow(state->inputEdit, !busy);
@@ -307,6 +374,8 @@ static void GuiSetBusy(GuiState *state, bool busy)
     EnableWindow(state->compactButton, !busy);
     EnableWindow(state->statsButton, !busy);
     EnableWindow(state->helpButton, !busy);
+    EnableWindow(state->workspaceEdit, !busy);
+    EnableWindow(state->workspaceButton, !busy);
 }
 
 static void GuiLayout(GuiState *state)
@@ -323,14 +392,17 @@ static void GuiLayout(GuiState *state)
     }
     const int inputHeight = 80;
     int inputY = height - 190;
-    if (inputY < 60) {
-        inputY = 60;
+    if (inputY < 90) {
+        inputY = 90;
     }
-    int historyHeight = inputY - 20;
+    int historyHeight = inputY - 50;
     if (historyHeight < 50) {
         historyHeight = 50;
     }
-    MoveWindow(state->historyEdit, 10, 10, width - 20, historyHeight, TRUE);
+    MoveWindow(state->workspaceLabel, 10, 10, 85, 20, TRUE);
+    MoveWindow(state->workspaceEdit, 100, 10, width - 190, 25, TRUE);
+    MoveWindow(state->workspaceButton, width - 85, 10, 75, 25, TRUE);
+    MoveWindow(state->historyEdit, 10, 40, width - 20, historyHeight, TRUE);
     MoveWindow(state->inputEdit, 10, inputY, width - 190, inputHeight, TRUE);
     MoveWindow(state->sendButton, width - 170, inputY, 160, 25, TRUE);
     MoveWindow(state->clearButton, width - 170, inputY + 35, 160, 25, TRUE);
@@ -374,7 +446,7 @@ static DWORD WINAPI GuiWorker(LPVOID parameter)
     std::string error;
     if (request->kind == GUI_WORKER_CHAT) {
         result->success = chatTurn(state->host, state->port, state->path, state->apiKey,
-                                   state->model, state->systemPrompt, state->history,
+                                   state->model, state->systemPrompt, state->workspace, state->history,
                                    request->prompt, state->maxToolRounds,
                                    state->autoCompactContextLimit, state->lastUsage,
                                    state->sessionUsage, state->totalUsage, error);
@@ -477,7 +549,8 @@ static std::string GuiStatsText(const GuiState *state)
 
 static std::string GuiHelpText()
 {
-    return "Commands:\n"
+    return "Workspace: edit the field above or use Browse... before sending.\n"
+           "Commands:\n"
            "  /help     Show this help.\n"
            "  /clear    Clear conversation and current-session usage.\n"
            "  /history  Show the conversation history.\n"
@@ -508,6 +581,14 @@ static void GuiSubmit(GuiState *state)
     std::string input = GuiGetInput(state);
     if (input.empty()) {
         return;
+    }
+    if (input[0] != '/') {
+        std::string workspaceError;
+        if (!GuiUpdateWorkspace(state, workspaceError)) {
+            GuiAppendText(state, workspaceError + "\n");
+            GuiSetStatus(state, "Error");
+            return;
+        }
     }
     if (state->inputHistory.empty() || state->inputHistory.back() != input) {
         state->inputHistory.push_back(input);
@@ -578,6 +659,16 @@ static LRESULT CALLBACK GuiInputProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 static void GuiCreateControls(GuiState *state)
 {
     HINSTANCE instance = GetModuleHandle(NULL);
+    state->workspaceLabel = CreateWindowExA(0, "STATIC", "Workspace:",
+        WS_CHILD | WS_VISIBLE | SS_LEFT, 10, 10, 85, 20,
+        state->hwnd, NULL, instance, NULL);
+    state->workspaceEdit = CreateWindowExA(0, "EDIT", "",
+        WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+        100, 10, 100, 25, state->hwnd, (HMENU)GUI_ID_WORKSPACE, instance, NULL);
+    SetWindowTextA(state->workspaceEdit, state->workspace.c_str());
+    state->workspaceButton = CreateWindowExA(0, "BUTTON", "Browse...",
+        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 190, 10, 75, 25,
+        state->hwnd, (HMENU)GUI_ID_WORKSPACE_BROWSE, instance, NULL);
     state->historyEdit = CreateWindowExA(0, "EDIT", "",
         WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
         10, 10, 100, 100, state->hwnd, (HMENU)GUI_ID_HISTORY, instance, NULL);
@@ -608,6 +699,9 @@ static void GuiCreateControls(GuiState *state)
     HFONT font = (HFONT)GetStockObject(SYSTEM_FIXED_FONT);
     SendMessageA(state->historyEdit, WM_SETFONT, (WPARAM)font, TRUE);
     font = (HFONT)GetStockObject(SYSTEM_FONT);
+    SendMessageA(state->workspaceLabel, WM_SETFONT, (WPARAM)font, TRUE);
+    SendMessageA(state->workspaceEdit, WM_SETFONT, (WPARAM)font, TRUE);
+    SendMessageA(state->workspaceButton, WM_SETFONT, (WPARAM)font, TRUE);
     SendMessageA(state->inputEdit, WM_SETFONT, (WPARAM)font, TRUE);
     SendMessageA(state->sendButton, WM_SETFONT, (WPARAM)font, TRUE);
     SendMessageA(state->clearButton, WM_SETFONT, (WPARAM)font, TRUE);
@@ -646,6 +740,10 @@ static LRESULT CALLBACK GuiWindowProc(HWND hwnd, UINT message, WPARAM wParam, LP
         }
         if (HIWORD(wParam) == BN_CLICKED) {
             int id = LOWORD(wParam);
+            if (id == GUI_ID_WORKSPACE_BROWSE) {
+                GuiBrowseWorkspace(state);
+                return 0;
+            }
             if (id == GUI_ID_SEND) {
                 GuiSubmit(state);
                 return 0;
@@ -735,8 +833,13 @@ static bool GuiContainsLineBreak(const std::string &value)
 
 static bool GuiLoadConfiguration(GuiState *state, std::string &error)
 {
-    if (!loadConfig("config.txt", state->host, state->port, state->path, state->model,
-                    state->apiKey, state->maxToolRounds, state->autoCompactContextLimit, error)) {
+    std::string configPath;
+    if (!getHarnessFilePath(std::string(), "config.txt", configPath, error)) {
+        return false;
+    }
+    if (!loadConfig(configPath.c_str(), state->host, state->port, state->path, state->model,
+                    state->apiKey, state->maxToolRounds, state->autoCompactContextLimit,
+                    state->workspace, error)) {
         return false;
     }
     const char *environmentModel = getenv("OPENAI_MODEL");
@@ -770,9 +873,18 @@ static bool GuiLoadConfiguration(GuiState *state, std::string &error)
     if (state->path.empty() || state->path[0] != '/') {
         state->path = std::string("/") + state->path;
     }
-    if (!loadSystemPrompt("agents.md", state->systemPrompt, error)) {
+    std::string agentsPath;
+    if (!getHarnessFilePath(std::string(), "agents.md", agentsPath, error)) {
         return false;
     }
+    if (!loadSystemPrompt(agentsPath.c_str(), state->systemPrompt, error)) {
+        return false;
+    }
+    std::string workspaceRoot;
+    if (!resolveWorkspaceDirectory(state->workspace, workspaceRoot, error)) {
+        return false;
+    }
+    state->workspace = workspaceRoot;
     return true;
 }
 

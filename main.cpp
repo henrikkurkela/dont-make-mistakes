@@ -127,15 +127,16 @@ static void restoreConsoleColors()
 #ifndef HARNESS_GUI
 static void printUsage(FILE *out, const char *program)
 {
-    fprintf(out, "Usage: %s [-h host] [-p port] [-r path] [-m model] [prompt]\n", program);
+    fprintf(out, "Usage: %s [-h host] [-p port] [-r path] [-m model] [-c config] [-a agents] [-w workspace] [prompt]\n", program);
     fprintf(out, "Interactive chat: type a message and press Enter; ESC quits.\n");
-    fprintf(out, "Config: config.txt in the current directory; keys: api_key, model, host, port, path, max_tool_rounds,\n");
-    fprintf(out, "auto_compact_context_limit.\n");
-    fprintf(out, "System prompt: optional agents.md in the current directory.\n");
+    fprintf(out, "Config: config.txt beside the executable unless -c is used; keys: api_key, model, host, port, path,\n");
+    fprintf(out, "workspace, max_tool_rounds, auto_compact_context_limit.\n");
+    fprintf(out, "System prompt: agents.md beside the executable unless -a is used.\n");
+    fprintf(out, "Workspace: file tools use -w or the workspace config value; defaults to the current directory.\n");
     fprintf(out, "Precedence: command line > environment > config.txt > defaults.\n");
     fprintf(out, "Environment: OPENAI_API_KEY and OPENAI_MODEL override config.txt.\n");
     fprintf(out, "Defaults: host=example.invalid, port=9931, path=/v1/chat/completions, max_tool_rounds=32,\n");
-    fprintf(out, "auto_compact_context_limit=0 (disabled).\n");
+    fprintf(out, "auto_compact_context_limit=0 (disabled), workspace=current directory.\n");
 }
 #endif
 
@@ -207,7 +208,7 @@ static std::string lineError(int lineNumber, const std::string &message)
 
 bool loadConfig(const char *fileName, std::string &host, int &port, std::string &path,
                        std::string &model, std::string &apiKey, int &maxToolRounds,
-                       int &autoCompactContextLimit, std::string &error)
+                       int &autoCompactContextLimit, std::string &workspace, std::string &error)
 {
     FILE *file = fopen(fileName, "rb");
     if (file == NULL) {
@@ -261,6 +262,8 @@ bool loadConfig(const char *fileName, std::string &host, int &port, std::string 
                 valid = false;
                 break;
             }
+        } else if (key == "workspace") {
+            workspace = value;
         } else {
             error = lineError(lineNumber, "unknown key.");
             valid = false;
@@ -292,6 +295,84 @@ bool loadSystemPrompt(const char *fileName, std::string &systemPrompt, std::stri
         return false;
     }
     fclose(file);
+    return true;
+}
+
+static bool getExecutableDirectory(std::string &directory, std::string &error)
+{
+    char modulePath[1024];
+    DWORD length = GetModuleFileNameA(NULL, modulePath, (DWORD)sizeof(modulePath));
+    if (length == 0 || length >= sizeof(modulePath)) {
+        error = "Could not determine the executable directory.";
+        return false;
+    }
+    std::string fullPath(modulePath, (size_t)length);
+    size_t slash = fullPath.find_last_of("\\/");
+    if (slash == std::string::npos) {
+        error = "Could not determine the executable directory.";
+        return false;
+    }
+    directory = fullPath.substr(0, slash);
+    if (directory.empty()) {
+        directory = "\\";
+    } else if (directory.size() == 2 && directory[1] == ':') {
+        directory += "\\";
+    }
+    return true;
+}
+
+bool getHarnessFilePath(const std::string &overridePath, const char *defaultName,
+                        std::string &path, std::string &error)
+{
+    if (!overridePath.empty()) {
+        path = overridePath;
+        return true;
+    }
+    std::string directory;
+    if (!getExecutableDirectory(directory, error)) {
+        return false;
+    }
+    path = directory;
+    if (path.empty() || (path[path.size() - 1] != '\\' && path[path.size() - 1] != '/')) {
+        path += "\\";
+    }
+    path += defaultName;
+    return true;
+}
+
+bool resolveWorkspaceDirectory(const std::string &workspace, std::string &root,
+                               std::string &error)
+{
+    if (workspace.find('\r') != std::string::npos || workspace.find('\n') != std::string::npos) {
+        error = "Invalid workspace.";
+        return false;
+    }
+    if (workspace.empty()) {
+        char currentDirectory[1024];
+        DWORD length = GetCurrentDirectoryA((DWORD)sizeof(currentDirectory), currentDirectory);
+        if (length == 0 || length >= sizeof(currentDirectory)) {
+            error = "Could not determine the current directory.";
+            return false;
+        }
+        root.assign(currentDirectory, (size_t)length);
+    } else {
+        char fullPath[1024];
+        DWORD length = GetFullPathNameA(workspace.c_str(), (DWORD)sizeof(fullPath), fullPath, NULL);
+        if (length == 0 || length >= sizeof(fullPath)) {
+            error = "Could not resolve the workspace directory.";
+            return false;
+        }
+        root.assign(fullPath, (size_t)length);
+    }
+    DWORD attributes = GetFileAttributesA(root.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        error = "Workspace directory does not exist.";
+        return false;
+    }
+    if ((attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        error = "Workspace path is not a directory.";
+        return false;
+    }
     return true;
 }
 
@@ -658,7 +739,7 @@ static bool normalizeToolPath(const std::string &input, std::string &normalized,
         return false;
     }
     if (input[0] == '/' || input[0] == '\\' || input.find(':') != std::string::npos) {
-        error = "Use a relative path inside the harness directory.";
+        error = "Use a relative path inside the workspace directory.";
         return false;
     }
     std::string separated = input;
@@ -711,32 +792,31 @@ static bool normalizeToolPath(const std::string &input, std::string &normalized,
     return true;
 }
 
-static bool resolveToolPathWithRelative(const std::string &input, std::string &fullPath,
-                                        std::string &relativePath, std::string &error)
+static bool resolveToolPathWithRelative(const std::string &input, const std::string &workspaceRoot,
+                                        std::string &fullPath, std::string &relativePath, std::string &error)
 {
     std::string normalized;
     if (!normalizeToolPath(input, normalized, error)) {
         return false;
     }
     relativePath = normalized;
-    char currentDirectory[1024];
-    DWORD length = GetCurrentDirectoryA((DWORD)sizeof(currentDirectory), currentDirectory);
-    if (length == 0 || length >= sizeof(currentDirectory)) {
-        error = "Could not determine the harness directory.";
+    if (workspaceRoot.empty()) {
+        error = "Workspace directory is not set.";
         return false;
     }
-    fullPath = currentDirectory;
-    if (fullPath[fullPath.size() - 1] != '\\') {
+    fullPath = workspaceRoot;
+    if (fullPath[fullPath.size() - 1] != '\\' && fullPath[fullPath.size() - 1] != '/') {
         fullPath += "\\";
     }
     fullPath += normalized;
     return true;
 }
 
-static bool resolveToolPath(const std::string &input, std::string &fullPath, std::string &error)
+static bool resolveToolPath(const std::string &input, const std::string &workspaceRoot,
+                            std::string &fullPath, std::string &error)
 {
     std::string relativePath;
-    return resolveToolPathWithRelative(input, fullPath, relativePath, error);
+    return resolveToolPathWithRelative(input, workspaceRoot, fullPath, relativePath, error);
 }
 
 static bool readToolFile(const std::string &fullPath, std::string &content, std::string &error)
@@ -1839,7 +1919,8 @@ static bool toolDryRunArgument(const std::string &arguments, bool &dryRun, std::
     return false;
 }
 
-static bool executeHarnessTool(const ToolCall &call, std::string &result, std::string &error)
+static bool executeHarnessTool(const ToolCall &call, const std::string &workspaceRoot,
+                               std::string &result, std::string &error)
 {
     if (call.name == "get_os_version") {
         return getOsVersionTool(result, error);
@@ -1862,8 +1943,8 @@ static bool executeHarnessTool(const ToolCall &call, std::string &result, std::s
         }
         std::string fullSourcePath;
         std::string fullDestinationPath;
-        if (!resolveToolPath(sourcePath, fullSourcePath, error) ||
-            !resolveToolPath(destinationPath, fullDestinationPath, error)) {
+        if (!resolveToolPath(sourcePath, workspaceRoot, fullSourcePath, error) ||
+            !resolveToolPath(destinationPath, workspaceRoot, fullDestinationPath, error)) {
             return false;
         }
         bool succeeded = call.name == "move_file" ?
@@ -1891,7 +1972,7 @@ static bool executeHarnessTool(const ToolCall &call, std::string &result, std::s
     }
     std::string fullPath;
     std::string relativePath;
-    if (!resolveToolPathWithRelative(path, fullPath, relativePath, error)) {
+    if (!resolveToolPathWithRelative(path, workspaceRoot, fullPath, relativePath, error)) {
         return false;
     }
     if (call.name == "list_directory") {
@@ -1972,7 +2053,7 @@ static bool executeHarnessTool(const ToolCall &call, std::string &result, std::s
     }
     if (call.name == "delete_directory") {
         if (relativePath == ".") {
-            error = "Cannot delete the harness directory.";
+            error = "Cannot delete the workspace directory.";
             return false;
         }
         if (!deleteDirectoryTool(fullPath, dryRun, error)) {
@@ -1991,17 +2072,17 @@ static bool executeHarnessTool(const ToolCall &call, std::string &result, std::s
 static std::string toolDefinitionsJson()
 {
     std::string tools = "[";
-    tools += "{\"type\":\"function\",\"function\":{\"name\":\"list_directory\",\"description\":\"List files and directories using a path relative to the harness directory. Returns at most 200 sorted entries.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}";
+    tools += "{\"type\":\"function\",\"function\":{\"name\":\"list_directory\",\"description\":\"List files and directories using a path relative to the workspace directory. Returns at most 200 sorted entries.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}";
     tools += ",{\"type\":\"function\",\"function\":{\"name\":\"search_files\",\"description\":\"Recursively search file names for a case-insensitive substring. Returns at most 100 workspace-relative matches and skips config files and .git.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"}},\"required\":[\"path\",\"query\"]}}}";
     tools += ",{\"type\":\"function\",\"function\":{\"name\":\"file_info\",\"description\":\"Return the type, size, and basic attributes of a file or directory.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}";
-    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read a text file using a path relative to the harness directory. config.txt and agents.md are blocked.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}";
+    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read a text file using a path relative to the workspace directory. config.txt and agents.md are blocked.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}";
     tools += ",{\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"description\":\"Replace exactly one occurrence of old_string in a text file. For an empty file, use an empty old_string and put initial content in new_string. Line breaks are normalized to CRLF. Set dry_run to true to validate without writing.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_string\":{\"type\":\"string\"},\"new_string\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"old_string\",\"new_string\"]}}}";
     tools += ",{\"type\":\"function\",\"function\":{\"name\":\"create_file\",\"description\":\"Create a new text file with the supplied content. Fails if the file already exists. Line breaks are normalized to CRLF. Set dry_run to true to validate without writing.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"content\"]}}}";
-    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"move_file\",\"description\":\"Move or rename a file using paths relative to the harness directory. Fails if the source does not exist or the destination already exists. Set dry_run to true to validate without moving.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"source_path\":{\"type\":\"string\"},\"destination_path\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"source_path\",\"destination_path\"]}}}";
+    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"move_file\",\"description\":\"Move or rename a file using paths relative to the workspace directory. Fails if the source does not exist or the destination already exists. Set dry_run to true to validate without moving.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"source_path\":{\"type\":\"string\"},\"destination_path\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"source_path\",\"destination_path\"]}}}";
     tools += ",{\"type\":\"function\",\"function\":{\"name\":\"copy_file\",\"description\":\"Copy a file without overwriting an existing destination. Set dry_run to true to validate without copying.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"source_path\":{\"type\":\"string\"},\"destination_path\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"source_path\",\"destination_path\"]}}}";
     tools += ",{\"type\":\"function\",\"function\":{\"name\":\"create_directory\",\"description\":\"Create a directory and any missing parent directories. Fails if the path already exists. Set dry_run to true to validate without creating.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}}}";
-    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"delete_file\",\"description\":\"Delete a file using a path relative to the harness directory. Set dry_run to true to validate without deleting.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}}}";
-    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"delete_directory\",\"description\":\"Delete an empty directory using a path relative to the harness directory. Fails if the directory is not empty. Set dry_run to true to validate without deleting.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}}}";
+    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"delete_file\",\"description\":\"Delete a file using a path relative to the workspace directory. Set dry_run to true to validate without deleting.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}}}";
+    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"delete_directory\",\"description\":\"Delete an empty directory using a path relative to the workspace directory. Fails if the directory is not empty. Set dry_run to true to validate without deleting.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}}}";
     tools += ",{\"type\":\"function\",\"function\":{\"name\":\"get_os_version\",\"description\":\"Return the Windows version and guidance for text-file line endings. Call before editing files on legacy Windows.\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}";
     tools += "]";
     return tools;
@@ -2281,8 +2362,8 @@ bool compactMessages(const std::string &host, int port, const std::string &path,
 
 bool chatTurn(const std::string &host, int port, const std::string &path,
                      const std::string &apiKey, const std::string &model,
-                     const std::string &systemPrompt, std::vector<ChatMessage> &history,
-                     const std::string &prompt, int maxToolRounds,
+                     const std::string &systemPrompt, const std::string &workspaceRoot,
+                     std::vector<ChatMessage> &history, const std::string &prompt, int maxToolRounds,
                      int autoCompactContextLimit, TokenUsage &lastUsage,
                      TokenUsage &sessionUsage, TokenUsage &totalUsage, std::string &error)
 {
@@ -2364,7 +2445,7 @@ bool chatTurn(const std::string &host, int port, const std::string &path,
             emitHarnessOutput(toolLabel, HARNESS_OUTPUT_TOOL);
             std::string result;
             std::string toolError;
-            if (!executeHarnessTool(calls[i], result, toolError)) {
+            if (!executeHarnessTool(calls[i], workspaceRoot, result, toolError)) {
                 result = toolError;
             }
             ChatMessage toolMessage;
@@ -2456,6 +2537,39 @@ static void readChatInput(std::string &input, bool &quit,
     }
 }
 
+static bool scanHarnessPathOptions(int argc, char **argv, std::string &configFile,
+                                   std::string &agentsFile, std::string &error)
+{
+    for (int index = 1; index < argc; ++index) {
+        const char *argument = argv[index];
+        if (strcmp(argument, "--") == 0 || strcmp(argument, "--help") == 0 ||
+            argument[0] != '-' || argument[1] == '\0') {
+            break;
+        }
+        if (strcmp(argument, "-c") == 0 || strcmp(argument, "-a") == 0) {
+            if (index + 1 >= argc) {
+                error = std::string(argument) + " requires a file path.";
+                return false;
+            }
+            if (strcmp(argument, "-c") == 0) {
+                configFile = argv[index + 1];
+            } else {
+                agentsFile = argv[index + 1];
+            }
+            ++index;
+            continue;
+        }
+        if (strcmp(argument, "-h") == 0 || strcmp(argument, "-p") == 0 ||
+            strcmp(argument, "-r") == 0 || strcmp(argument, "-m") == 0 ||
+            strcmp(argument, "-w") == 0) {
+            if (index + 1 < argc) {
+                ++index;
+            }
+        }
+    }
+    return true;
+}
+
 int main(int argc, char **argv)
 {
     std::string host = "example.invalid";
@@ -2463,11 +2577,23 @@ int main(int argc, char **argv)
     std::string path = "/v1/chat/completions";
     std::string model;
     std::string apiKey;
+    std::string workspace;
     int maxToolRounds = 32;
     int autoCompactContextLimit = 0;
+    std::string configFile;
+    std::string agentsFile;
     std::string configError;
-    if (!loadConfig("config.txt", host, port, path, model, apiKey, maxToolRounds,
-                    autoCompactContextLimit, configError)) {
+    if (!scanHarnessPathOptions(argc, argv, configFile, agentsFile, configError)) {
+        fprintf(stderr, "%s\n", configError.c_str());
+        return 2;
+    }
+    std::string configPath;
+    if (!getHarnessFilePath(configFile, "config.txt", configPath, configError)) {
+        fprintf(stderr, "%s\n", configError.c_str());
+        return 2;
+    }
+    if (!loadConfig(configPath.c_str(), host, port, path, model, apiKey, maxToolRounds,
+                    autoCompactContextLimit, workspace, configError)) {
         fprintf(stderr, "%s\n", configError.c_str());
         return 2;
     }
@@ -2530,6 +2656,31 @@ int main(int argc, char **argv)
             index += 2;
             continue;
         }
+        if (strcmp(argv[index], "-c") == 0) {
+            if (index + 1 >= argc) {
+                fprintf(stderr, "-c requires a file path.\n");
+                return 2;
+            }
+            index += 2;
+            continue;
+        }
+        if (strcmp(argv[index], "-a") == 0) {
+            if (index + 1 >= argc) {
+                fprintf(stderr, "-a requires a file path.\n");
+                return 2;
+            }
+            index += 2;
+            continue;
+        }
+        if (strcmp(argv[index], "-w") == 0) {
+            if (index + 1 >= argc) {
+                fprintf(stderr, "-w requires a workspace directory.\n");
+                return 2;
+            }
+            workspace = argv[index + 1];
+            index += 2;
+            continue;
+        }
         if (argv[index][0] == '-' && argv[index][1] != '\0') {
             fprintf(stderr, "Unknown option: %s\n", argv[index]);
             return 2;
@@ -2568,9 +2719,20 @@ int main(int argc, char **argv)
         path = std::string("/") + path;
     }
 
+    std::string workspaceRoot;
+    if (!resolveWorkspaceDirectory(workspace, workspaceRoot, configError)) {
+        fprintf(stderr, "%s\n", configError.c_str());
+        return 2;
+    }
+
     std::string systemPrompt;
     std::string agentsError;
-    if (!loadSystemPrompt("agents.md", systemPrompt, agentsError)) {
+    std::string agentsPath;
+    if (!getHarnessFilePath(agentsFile, "agents.md", agentsPath, agentsError)) {
+        fprintf(stderr, "%s\n", agentsError.c_str());
+        return 2;
+    }
+    if (!loadSystemPrompt(agentsPath.c_str(), systemPrompt, agentsError)) {
         fprintf(stderr, "%s\n", agentsError.c_str());
         return 2;
     }
@@ -2594,7 +2756,7 @@ int main(int argc, char **argv)
     resetConsoleColor(stdout);
     if (!initialPrompt.empty()) {
         std::string error;
-        if (!chatTurn(host, port, path, apiKey, model, systemPrompt, history, initialPrompt, maxToolRounds, autoCompactContextLimit, lastUsage, sessionUsage, totalUsage, error)) {
+        if (!chatTurn(host, port, path, apiKey, model, systemPrompt, workspaceRoot, history, initialPrompt, maxToolRounds, autoCompactContextLimit, lastUsage, sessionUsage, totalUsage, error)) {
             printError(error);
         }
     }
@@ -2656,7 +2818,7 @@ int main(int argc, char **argv)
             continue;
         }
         std::string error;
-        if (!chatTurn(host, port, path, apiKey, model, systemPrompt, history, input, maxToolRounds, autoCompactContextLimit, lastUsage, sessionUsage, totalUsage, error)) {
+        if (!chatTurn(host, port, path, apiKey, model, systemPrompt, workspaceRoot, history, input, maxToolRounds, autoCompactContextLimit, lastUsage, sessionUsage, totalUsage, error)) {
             printError(error);
         }
     }

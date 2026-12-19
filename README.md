@@ -49,9 +49,9 @@ Automatic file tools require an endpoint that supports OpenAI-compatible functio
 
 ## Setup
 
-1. Copy `config.example.txt` to `config.txt`.
-2. Fill in `model` and `api_key`, and adjust `host`, `port`, and `path` if needed.
-3. Optionally copy `agents.example.md` to `agents.md` and add a system prompt.
+1. Copy `config.example.txt` to `config.txt` beside the executable (`harness.exe` or `harness_gui.exe`), or use the CLI's `-c` option to select another config file.
+2. Fill in `model` and `api_key`, and adjust `host`, `port`, `path`, and optionally `workspace` if needed.
+3. Optionally copy `agents.example.md` to `agents.md` beside the executable (or use the CLI's `-a` option to select another system-prompt file) and add a system prompt.
 4. Build from this directory using your MinGW toolchain. The default target builds both frontends:
 
    ```bat
@@ -66,7 +66,7 @@ Automatic file tools require an endpoint that supports OpenAI-compatible functio
    ```
    `GCC_DIR` is detected from the compiler and can also be overridden.
 
-5. Run the harness from this directory:
+5. Run the executable by its full path or a shortcut; it does not need to be in the workspace:
 
    ```bat
    harness.exe
@@ -77,7 +77,9 @@ Automatic file tools require an endpoint that supports OpenAI-compatible functio
    harness_gui.exe
    ```
 
-Running from the project directory lets either frontend find `config.txt` and `agents.md`, and keeps file tools confined to that workspace. The GUI uses the same configuration and environment overrides as the CLI; an optional command-line prompt is sent after the window opens.
+   If the executable is not on `PATH`, use its full path or a shortcut.
+
+Both frontends look for `config.txt` and `agents.md` beside the executable by default. The CLI can override those locations with `-c` and `-a`, and select the workspace with `-w`. File tools use the workspace selected by `workspace` or `-w`; if that is empty, they use the current working directory. The GUI provides a **Workspace** field and **Browse...** button for choosing it and uses the default config and system-prompt locations. The GUI uses the same configuration values and environment overrides as the CLI; an optional command-line prompt is sent after the window opens.
 
 ## Configuration
 
@@ -87,13 +89,14 @@ Running from the project directory lets either frontend find `config.txt` and `a
 host=example.invalid
 port=9931
 path=/v1/chat/completions
+workspace=C:\work\project
 max_tool_rounds=32
 auto_compact_context_limit=0
 model=your-model-name
 api_key=your-api-key
 ```
 
-Supported keys are `host`, `port`, `path`, `model`, `api_key`, `max_tool_rounds`, and `auto_compact_context_limit`. The tool-round limit defaults to `32` and must be between `1` and `1000`. The autocompaction limit defaults to `0` (disabled) and accepts values from `0` through `1048576` tokens.
+Supported keys are `host`, `port`, `path`, `workspace`, `model`, `api_key`, `max_tool_rounds`, and `auto_compact_context_limit`. The tool-round limit defaults to `32` and must be between `1` and `1000`. The autocompaction limit defaults to `0` (disabled) and accepts values from `0` through `1048576` tokens. `workspace` is the directory used by file tools; it may be absolute or relative to the current directory. If it is empty or omitted, the current working directory is used. The executable directory is not implicitly used as the workspace.
 
 `host` must be an address reachable from the Windows 9x machine. `example.invalid` is a non-resolving placeholder; replace it with your endpoint's hostname or IP address. `127.0.0.1` only works when the endpoint runs on that same machine.
 
@@ -104,7 +107,12 @@ Environment variables `OPENAI_MODEL` and `OPENAI_API_KEY` can override the file 
 -p port       Endpoint port
 -r path       Endpoint path
 -m model      Model name
+-c config     Config file path (default: beside the executable)
+-a agents     System-prompt file path (default: beside the executable)
+-w workspace  Workspace directory for file tools
 ```
+
+Relative paths supplied through `-c`, `-a`, or `workspace` are resolved from the current working directory; absolute paths are recommended when launching from a shortcut.
 
 An optional command-line prompt is sent as the first message before entering interactive chat.
 
@@ -116,7 +124,7 @@ Set `auto_compact_context_limit` to a positive token threshold to enable automat
 
 ## File tools
 
-File tools use paths relative to the harness working directory. Absolute paths and parent-directory traversal are rejected. `config.txt` and `agents.md` are blocked to avoid exposing local configuration.
+File tools use paths relative to the selected workspace directory, not the executable directory. Absolute paths and parent-directory traversal are rejected. `config.txt` and `agents.md` are blocked to avoid exposing local configuration.
 
 - `list_directory`: list a directory with `D` for directories and `F` for files. Results are sorted and limited to 200 entries.
 - `search_files`: recursively find file names containing `query` (case-insensitive). Results are workspace-relative, limited to 100 matches, and skip `config.txt`, `agents.md`, and `.git`.
@@ -128,7 +136,7 @@ File tools use paths relative to the harness working directory. Absolute paths a
 - `copy_file`: copy a file using `source_path` and `destination_path` without overwriting an existing destination.
 - `create_directory`: create a directory and any missing parent directories. It fails if the path already exists.
 - `delete_file`: delete a file. Use carefully; deletion is permanent.
-- `delete_directory`: delete an empty directory. It fails if the directory is not empty or is the harness directory.
+- `delete_directory`: delete an empty directory. It fails if the directory is not empty or is the workspace directory.
 - `get_os_version`: report the Windows version and text-file line-ending guidance.
 
 All mutating file tools accept `dry_run=true` to validate the operation without changing anything. Text writes normalize line breaks to CRLF and use a temporary file plus replacement to reduce the risk of corrupting the original. Text file tools currently accept files up to 4 MiB.
@@ -144,7 +152,7 @@ Keep backups or version control around important files, especially when using `e
 - `/stats`: show the last chat response’s prompt, completion, and total tokens, current-session usage since the last `/clear`, and cumulative total usage.
 - `/quit`: quit the harness.
 
-Use the up and down arrow keys to recall submitted input. ESC also quits the CLI; the GUI supports the same commands through its input and buttons.
+Use the up and down arrow keys to recall submitted input. ESC also quits the CLI; the GUI supports the same commands through its input and buttons. The GUI workspace field can be changed between chat turns; the new directory is validated before the next request.
 
 ## Project files
 

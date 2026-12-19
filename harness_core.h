@@ -38,9 +38,13 @@ typedef void (*HarnessOutputCallback)(const std::string &text, int kind, void *c
 
 void setHarnessOutputCallback(HarnessOutputCallback callback, void *context);
 bool harnessUtf8ToWide(const std::string &text, std::vector<WCHAR> &wide);
+bool getHarnessFilePath(const std::string &overridePath, const char *defaultName,
+                        std::string &path, std::string &error);
+bool resolveWorkspaceDirectory(const std::string &workspace, std::string &root,
+                               std::string &error);
 bool loadConfig(const char *fileName, std::string &host, int &port, std::string &path,
                 std::string &model, std::string &apiKey, int &maxToolRounds,
-                int &autoCompactContextLimit, std::string &error);
+                int &autoCompactContextLimit, std::string &workspace, std::string &error);
 bool loadSystemPrompt(const char *fileName, std::string &systemPrompt, std::string &error);
 bool compactMessages(const std::string &host, int port, const std::string &path,
                      const std::string &apiKey, const std::string &model,
@@ -49,8 +53,8 @@ bool compactMessages(const std::string &host, int port, const std::string &path,
                      std::string &error);
 bool chatTurn(const std::string &host, int port, const std::string &path,
               const std::string &apiKey, const std::string &model,
-              const std::string &systemPrompt, std::vector<ChatMessage> &history,
-              const std::string &prompt, int maxToolRounds,
+              const std::string &systemPrompt, const std::string &workspaceRoot,
+              std::vector<ChatMessage> &history, const std::string &prompt, int maxToolRounds,
               int autoCompactContextLimit, TokenUsage &lastUsage,
               TokenUsage &sessionUsage, TokenUsage &totalUsage, std::string &error);
 
