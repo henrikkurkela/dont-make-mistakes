@@ -142,6 +142,65 @@ static std::string GuiAnsiToUtf8(const std::string &text)
     return result;
 }
 
+static std::string GuiAsciiFallback(const std::string &text)
+{
+    std::string result;
+    for (size_t i = 0; i < text.size(); ++i) {
+        unsigned char c = (unsigned char)text[i];
+        if (c == '\r' || c == '\n' || c == '\t') {
+            result += (char)c;
+        } else if (c >= 32 && c <= 126) {
+            result += (char)c;
+        } else {
+            result += '?';
+        }
+    }
+    return result;
+}
+
+static std::string GuiWideAsciiFallback(const std::vector<WCHAR> &wide)
+{
+    std::string result;
+    for (size_t i = 0; i < wide.size(); ++i) {
+        WCHAR c = wide[i];
+        if (c == '\r' || c == '\n' || c == '\t') {
+            result += (char)c;
+        } else if (c >= 32 && c <= 126) {
+            result += (char)c;
+        } else {
+            result += '?';
+        }
+    }
+    return result;
+}
+
+static void GuiReplacePunctuation(std::vector<WCHAR> &wide)
+{
+    std::vector<WCHAR> result;
+    for (size_t i = 0; i < wide.size(); ++i) {
+        WCHAR c = wide[i];
+        if (c == 0x2018 || c == 0x2019 || c == 0x201A || c == 0x201B) {
+            result.push_back('\'');
+        } else if (c == 0x201C || c == 0x201D || c == 0x201E || c == 0x201F) {
+            result.push_back('"');
+        } else if (c == 0x2010 || c == 0x2011 || c == 0x2012 || c == 0x2013 ||
+                   c == 0x2014 || c == 0x2015 || c == 0x2212) {
+            result.push_back('-');
+        } else if (c == 0x2026) {
+            result.push_back('.');
+            result.push_back('.');
+            result.push_back('.');
+        } else if (c == 0x00A0 || c == 0x2007 || c == 0x202F || c == 0x200B) {
+            result.push_back(' ');
+        } else if (c == 0x2022) {
+            result.push_back('*');
+        } else {
+            result.push_back(c);
+        }
+    }
+    wide = result;
+}
+
 static std::string GuiUtf8ToAnsi(const std::string &text)
 {
     if (text.empty()) {
@@ -149,15 +208,21 @@ static std::string GuiUtf8ToAnsi(const std::string &text)
     }
     std::vector<WCHAR> wide;
     if (!harnessUtf8ToWide(text, wide) || wide.empty() || wide.size() > 0x7FFFFFFF) {
-        return text;
+        return GuiAsciiFallback(text);
     }
-    int convertedLength = WideCharToMultiByte(CP_ACP, 0, &wide[0], (int)wide.size(), NULL, 0, NULL, NULL);
+    GuiReplacePunctuation(wide);
+    CHAR defaultChar = '?';
+    BOOL usedDefaultChar = FALSE;
+    int convertedLength = WideCharToMultiByte(CP_ACP, 0, &wide[0], (int)wide.size(),
+                                               NULL, 0, &defaultChar, &usedDefaultChar);
     if (convertedLength <= 0) {
-        return text;
+        return GuiWideAsciiFallback(wide);
     }
     std::vector<char> converted((size_t)convertedLength);
-    if (WideCharToMultiByte(CP_ACP, 0, &wide[0], (int)wide.size(), &converted[0], convertedLength, NULL, NULL) <= 0) {
-        return text;
+    usedDefaultChar = FALSE;
+    if (WideCharToMultiByte(CP_ACP, 0, &wide[0], (int)wide.size(), &converted[0], convertedLength,
+                            &defaultChar, &usedDefaultChar) <= 0) {
+        return GuiWideAsciiFallback(wide);
     }
     return std::string(&converted[0], (size_t)convertedLength);
 }
@@ -173,16 +238,36 @@ static std::string GuiGetInput(GuiState *state)
     return std::string(&buffer[0], (size_t)copied);
 }
 
+static std::string GuiNormalizeLineBreaks(const std::string &input)
+{
+    std::string result;
+    for (size_t i = 0; i < input.size(); ++i) {
+        char c = input[i];
+        if (c == '\r') {
+            if (i + 1 < input.size() && input[i + 1] == '\n') {
+                ++i;
+            }
+            result += "\r\n";
+        } else if (c == '\n') {
+            result += "\r\n";
+        } else {
+            result += c;
+        }
+    }
+    return result;
+}
+
 static void GuiSetInput(GuiState *state, const std::string &text)
 {
-    SetWindowTextA(state->inputEdit, text.c_str());
+    std::string normalized = GuiNormalizeLineBreaks(text);
+    SetWindowTextA(state->inputEdit, normalized.c_str());
     int length = GetWindowTextLengthA(state->inputEdit);
     SendMessageA(state->inputEdit, EM_SETSEL, (WPARAM)length, (LPARAM)length);
 }
 
 static void GuiSetText(HWND control, const std::string &text)
 {
-    std::string ansi = GuiUtf8ToAnsi(text);
+    std::string ansi = GuiUtf8ToAnsi(GuiNormalizeLineBreaks(text));
     SetWindowTextA(control, ansi.c_str());
 }
 
@@ -191,7 +276,7 @@ static void GuiAppendText(GuiState *state, const std::string &text)
     if (text.empty()) {
         return;
     }
-    std::string ansi = GuiUtf8ToAnsi(text);
+    std::string ansi = GuiUtf8ToAnsi(GuiNormalizeLineBreaks(text));
     LONG style = GetWindowLong(state->historyEdit, GWL_STYLE);
     SetWindowLong(state->historyEdit, GWL_STYLE, style & ~ES_READONLY);
     int length = GetWindowTextLengthA(state->historyEdit);
@@ -209,7 +294,7 @@ static void GuiSetStatus(GuiState *state, const std::string &text)
 
 static void GuiShowError(HWND hwnd, const std::string &text)
 {
-    std::string ansi = GuiUtf8ToAnsi(text);
+    std::string ansi = GuiUtf8ToAnsi(GuiNormalizeLineBreaks(text));
     MessageBoxA(hwnd, ansi.c_str(), "Don't Make Mistakes", MB_OK | MB_ICONERROR);
 }
 
@@ -236,7 +321,8 @@ static void GuiLayout(GuiState *state)
     if (height < 320) {
         height = 320;
     }
-    int inputY = height - 115;
+    const int inputHeight = 80;
+    int inputY = height - 190;
     if (inputY < 60) {
         inputY = 60;
     }
@@ -245,9 +331,12 @@ static void GuiLayout(GuiState *state)
         historyHeight = 50;
     }
     MoveWindow(state->historyEdit, 10, 10, width - 20, historyHeight, TRUE);
-    MoveWindow(state->inputEdit, 10, inputY, width - 190, 25, TRUE);
-    MoveWindow(state->sendButton, width - 170, inputY, 75, 25, TRUE);
-    MoveWindow(state->clearButton, width - 90, inputY, 80, 25, TRUE);
+    MoveWindow(state->inputEdit, 10, inputY, width - 190, inputHeight, TRUE);
+    MoveWindow(state->sendButton, width - 170, inputY, 160, 25, TRUE);
+    MoveWindow(state->clearButton, width - 170, inputY + 35, 160, 25, TRUE);
+    BringWindowToTop(state->inputEdit);
+    BringWindowToTop(state->sendButton);
+    BringWindowToTop(state->clearButton);
     int commandY = height - 80;
     int commandWidth = (width - 35) / 4;
     if (commandWidth < 60) {
@@ -315,12 +404,17 @@ static void GuiStartWorker(GuiState *state, GuiWorkerKind kind, const std::strin
     state->busy = true;
     GuiSetBusy(state, true);
     GuiSetStatus(state, kind == GUI_WORKER_COMPACT ? "Compacting..." : "Working...");
-    HANDLE thread = CreateThread(NULL, 0, GuiWorker, request, 0, NULL);
+    DWORD threadId = 0;
+    HANDLE thread = CreateThread(NULL, 0, GuiWorker, request, 0, &threadId);
     if (thread == NULL) {
+        DWORD threadError = GetLastError();
         state->busy = false;
         GuiSetBusy(state, false);
         delete request;
-        GuiAppendText(state, "Could not start the background task.\n");
+        char errorBuffer[160];
+        sprintf(errorBuffer, "Could not start the background task (Win32 error %lu).\n",
+                (unsigned long)threadError);
+        GuiAppendText(state, errorBuffer);
         GuiSetStatus(state, "Error");
         return;
     }
@@ -472,6 +566,9 @@ static LRESULT CALLBACK GuiInputProc(HWND hwnd, UINT message, WPARAM wParam, LPA
             return 0;
         }
     }
+    if (state != NULL && message == WM_CHAR && (wParam == VK_RETURN || wParam == '\n')) {
+        return 0;
+    }
     if (state != NULL && state->inputProc != NULL) {
         return CallWindowProc(state->inputProc, hwnd, message, wParam, lParam);
     }
@@ -482,11 +579,11 @@ static void GuiCreateControls(GuiState *state)
 {
     HINSTANCE instance = GetModuleHandle(NULL);
     state->historyEdit = CreateWindowExA(0, "EDIT", "",
-        WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
         10, 10, 100, 100, state->hwnd, (HMENU)GUI_ID_HISTORY, instance, NULL);
     state->inputEdit = CreateWindowExA(0, "EDIT", "",
-        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-        10, 100, 100, 25, state->hwnd, (HMENU)GUI_ID_INPUT, instance, NULL);
+        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL,
+        10, 100, 100, 80, state->hwnd, (HMENU)GUI_ID_INPUT, instance, NULL);
     state->sendButton = CreateWindowExA(0, "BUTTON", "Send",
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 110, 100, 75, 25,
         state->hwnd, (HMENU)GUI_ID_SEND, instance, NULL);
@@ -726,10 +823,11 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previousInstance, LPSTR command
     }
     ShowWindow(hwnd, showCommand);
     UpdateWindow(hwnd);
+    SetFocus(state->inputEdit);
     GuiAppendText(state, "Chat with " + state->model + ". Press Enter to send. Type /help for commands.\n");
     GuiSetStatus(state, "Ready");
     if (commandLine != NULL && commandLine[0] != '\0') {
-        SetWindowTextA(state->inputEdit, commandLine);
+        GuiSetInput(state, commandLine);
         GuiSubmit(state);
     }
     MSG message;
