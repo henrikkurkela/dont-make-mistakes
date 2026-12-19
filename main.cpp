@@ -1435,8 +1435,8 @@ static void printChatHelp()
     printColoredText(stdout, CONSOLE_COLOR_HEADING, "File tools: ");
     printf("list_directory, search_files, file_info, read_file, edit_file,\n");
     printf("create_file, move_file, copy_file, create_directory, delete_file, delete_directory,\n");
-    printf("get_os_version.\n");
-    printf("Mutating file tools accept dry_run=true to validate without changing files.\n");
+    printf("get_os_version, run_command (allowlisted gcc/g++ only; no shell).\n");
+    printf("File tools and run_command accept dry_run=true to validate without changing files.\n");
 }
 
 static void printConversationHistory(const std::vector<ChatMessage> &history)
@@ -1895,6 +1895,98 @@ static bool toolArgumentString(const std::string &arguments, const std::string &
     return parseJsonString(arguments, position, value);
 }
 
+static bool toolOptionalStringArgument(const std::string &arguments, const std::string &name,
+                                       std::string &value, bool &present, std::string &error)
+{
+    present = false;
+    value.clear();
+    size_t position = findJsonField(arguments, 0, arguments.size(), name);
+    if (position == std::string::npos) {
+        return true;
+    }
+    present = true;
+    if (!parseJsonString(arguments, position, value)) {
+        error = name + " must be a string.";
+        return false;
+    }
+    return true;
+}
+
+static bool toolArgumentStringArray(const std::string &arguments, const std::string &name,
+                                    std::vector<std::string> &values, std::string &error)
+{
+    values.clear();
+    size_t position = findJsonField(arguments, 0, arguments.size(), name);
+    if (position == std::string::npos) {
+        return true;
+    }
+    size_t end = findJsonValueEnd(arguments, position);
+    if (end == std::string::npos || end <= position + 1 ||
+        arguments[position] != '[' || arguments[end - 1] != ']') {
+        error = name + " must be an array of strings.";
+        return false;
+    }
+    size_t cursor = position + 1;
+    size_t arrayEnd = end - 1;
+    bool expectValue = true;
+    for (;;) {
+        while (cursor < arrayEnd && isspace((unsigned char)arguments[cursor])) {
+            ++cursor;
+        }
+        if (cursor == arrayEnd) {
+            if (expectValue && !values.empty()) {
+                error = name + " must be an array of strings.";
+                return false;
+            }
+            break;
+        }
+        if (!expectValue) {
+            if (arguments[cursor] != ',') {
+                error = name + " must be an array of strings.";
+                return false;
+            }
+            ++cursor;
+            expectValue = true;
+            continue;
+        }
+        if (arguments[cursor] != '"') {
+            error = name + " must be an array of strings.";
+            return false;
+        }
+        std::string value;
+        if (!parseJsonString(arguments, cursor, value) || cursor > arrayEnd) {
+            error = name + " must be an array of strings.";
+            return false;
+        }
+        values.push_back(value);
+        expectValue = false;
+    }
+    return true;
+}
+
+static bool toolTimeoutArgument(const std::string &arguments, int &timeoutMs, std::string &error)
+{
+    timeoutMs = 60000;
+    size_t position = findJsonField(arguments, 0, arguments.size(), "timeout_ms");
+    if (position == std::string::npos) {
+        return true;
+    }
+    size_t end = findJsonValueEnd(arguments, position);
+    if (end == std::string::npos) {
+        error = "Invalid timeout_ms argument.";
+        return false;
+    }
+    std::string value = arguments.substr(position, end - position);
+    char *endPointer = NULL;
+    unsigned long parsed = strtoul(value.c_str(), &endPointer, 10);
+    if (endPointer == value.c_str() || *endPointer != '\0' || parsed < 1 || parsed > 300000) {
+        error = "timeout_ms must be between 1 and 300000.";
+        return false;
+    }
+    timeoutMs = (int)parsed;
+    return true;
+}
+
 static bool toolDryRunArgument(const std::string &arguments, bool &dryRun, std::string &error)
 {
     dryRun = false;
@@ -1919,11 +2011,453 @@ static bool toolDryRunArgument(const std::string &arguments, bool &dryRun, std::
     return false;
 }
 
+static bool canonicalPathForComparison(const std::string &path, std::string &canonical)
+{
+    char buffer[1024];
+    DWORD length = GetFullPathNameA(path.c_str(), (DWORD)sizeof(buffer), buffer, NULL);
+    if (length == 0 || length >= sizeof(buffer)) {
+        return false;
+    }
+    canonical = lowerCopy(std::string(buffer, (size_t)length));
+    for (size_t i = 0; i < canonical.size(); ++i) {
+        if (canonical[i] == '/') {
+            canonical[i] = '\\';
+        }
+    }
+    while (canonical.size() > 3 && canonical[canonical.size() - 1] == '\\') {
+        canonical.erase(canonical.size() - 1);
+    }
+    return true;
+}
+
+static bool pathIsWithinDirectory(const std::string &path, const std::string &directory, bool &within)
+{
+    std::string fullPath;
+    std::string fullDirectory;
+    within = false;
+    if (!canonicalPathForComparison(path, fullPath) ||
+        !canonicalPathForComparison(directory, fullDirectory) || fullDirectory.empty()) {
+        return false;
+    }
+    if (fullDirectory[fullDirectory.size() - 1] != '\\') {
+        fullDirectory += "\\";
+    }
+    within = fullPath.size() >= fullDirectory.size() &&
+             fullPath.compare(0, fullDirectory.size(), fullDirectory) == 0;
+    return true;
+}
+
+static bool resolveCompilerExecutable(const std::string &executable, const std::string &workspaceRoot,
+                                      std::string &resolved, std::string &error)
+{
+    if (executable.empty() || executable.find('/') != std::string::npos ||
+        executable.find('\\') != std::string::npos || executable.find(':') != std::string::npos) {
+        error = "executable must be gcc, gcc.exe, g++, or g++.exe without a path.";
+        return false;
+    }
+    std::string base = lowerCopy(executable);
+    std::string fileName;
+    if (base == "gcc" || base == "gcc.exe") {
+        fileName = "gcc.exe";
+    } else if (base == "g++" || base == "g++.exe") {
+        fileName = "g++.exe";
+    } else {
+        error = "Only gcc and g++ compilers are allowed.";
+        return false;
+    }
+    char path[1024];
+    DWORD length = SearchPathA(NULL, fileName.c_str(), "exe", (DWORD)sizeof(path), path, NULL);
+    if (length == 0 || length >= sizeof(path)) {
+        error = "Could not find ";
+        error += fileName;
+        error += " on PATH.";
+        return false;
+    }
+    resolved.assign(path, (size_t)length);
+    length = GetFullPathNameA(resolved.c_str(), (DWORD)sizeof(path), path, NULL);
+    if (length == 0 || length >= sizeof(path)) {
+        error = "Could not resolve the compiler path.";
+        return false;
+    }
+    resolved.assign(path, (size_t)length);
+    DWORD attributes = GetFileAttributesA(resolved.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        error = "Could not access the resolved compiler.";
+        return false;
+    }
+    std::string currentDirectory;
+    if (!resolveWorkspaceDirectory(std::string(), currentDirectory, error)) {
+        return false;
+    }
+    bool inWorkspace = false;
+    bool inCurrent = false;
+    if (!pathIsWithinDirectory(resolved, workspaceRoot, inWorkspace) ||
+        !pathIsWithinDirectory(resolved, currentDirectory, inCurrent)) {
+        error = "Could not validate the compiler path.";
+        return false;
+    }
+    if (inWorkspace || inCurrent) {
+        error = "Compiler executables inside the workspace or current directory are not allowed.";
+        return false;
+    }
+    return true;
+}
+
+static bool validateCommandArgument(const std::string &argument, std::string &error)
+{
+    for (size_t i = 0; i < argument.size(); ++i) {
+        unsigned char c = (unsigned char)argument[i];
+        if (c < 32 || c == 127) {
+            error = "Command arguments cannot contain control characters.";
+            return false;
+        }
+        if (c == '|' || c == '>' || c == '<' || c == '&' || c == ';') {
+            error = "Shell operators are not supported in command arguments.";
+            return false;
+        }
+    }
+    return true;
+}
+
+static std::string quoteCommandLineArgument(const std::string &argument)
+{
+    std::string result = "\"";
+    size_t backslashes = 0;
+    for (size_t i = 0; i < argument.size(); ++i) {
+        char c = argument[i];
+        if (c == '\\') {
+            ++backslashes;
+            continue;
+        }
+        if (c == '"') {
+            result.append(backslashes * 2 + 1, '\\');
+            result += '"';
+        } else {
+            result.append(backslashes, '\\');
+            result += c;
+        }
+        backslashes = 0;
+    }
+    result.append(backslashes * 2, '\\');
+    result += '"';
+    return result;
+}
+
+static bool buildCommandLine(const std::string &executable, const std::vector<std::string> &args,
+                             std::string &commandLine, std::string &error)
+{
+    commandLine = quoteCommandLineArgument(executable);
+    if (commandLine.size() > 16384) {
+        error = "Command line is too long.";
+        return false;
+    }
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (!validateCommandArgument(args[i], error)) {
+            return false;
+        }
+        commandLine += " ";
+        commandLine += quoteCommandLineArgument(args[i]);
+        if (commandLine.size() > 16384) {
+            error = "Command line is too long.";
+            return false;
+        }
+    }
+    return true;
+}
+
+static const size_t COMMAND_OUTPUT_LIMIT = 64 * 1024;
+
+struct CommandResources
+{
+    HANDLE stdinFile;
+    HANDLE stdoutFile;
+    HANDLE stderrFile;
+    HANDLE process;
+    HANDLE thread;
+    std::string stdoutPath;
+    std::string stderrPath;
+
+    CommandResources() : stdinFile(INVALID_HANDLE_VALUE), stdoutFile(INVALID_HANDLE_VALUE),
+                         stderrFile(INVALID_HANDLE_VALUE), process(NULL), thread(NULL)
+    {
+    }
+
+    ~CommandResources()
+    {
+        if (thread != NULL) {
+            CloseHandle(thread);
+        }
+        if (process != NULL) {
+            CloseHandle(process);
+        }
+        if (stdinFile != NULL && stdinFile != INVALID_HANDLE_VALUE) {
+            CloseHandle(stdinFile);
+        }
+        if (stdoutFile != NULL && stdoutFile != INVALID_HANDLE_VALUE) {
+            CloseHandle(stdoutFile);
+        }
+        if (stderrFile != NULL && stderrFile != INVALID_HANDLE_VALUE) {
+            CloseHandle(stderrFile);
+        }
+        if (!stdoutPath.empty()) {
+            DeleteFileA(stdoutPath.c_str());
+        }
+        if (!stderrPath.empty()) {
+            DeleteFileA(stderrPath.c_str());
+        }
+    }
+};
+
+static bool createCommandTempFile(const char *tempDirectory, std::string &path, HANDLE &file,
+                                  std::string &error)
+{
+    char filePath[1024];
+    if (GetTempFileNameA(tempDirectory, "dmm", 0, filePath) == 0) {
+        error = "Could not create compiler output file.";
+        return false;
+    }
+    path = filePath;
+    SECURITY_ATTRIBUTES security;
+    memset(&security, 0, sizeof(security));
+    security.nLength = sizeof(security);
+    security.bInheritHandle = TRUE;
+    file = CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, &security,
+                       OPEN_EXISTING, FILE_ATTRIBUTE_TEMPORARY, NULL);
+    if (file == NULL || file == INVALID_HANDLE_VALUE) {
+        error = "Could not open compiler output file.";
+        return false;
+    }
+    return true;
+}
+
+static HANDLE createCommandNullInput()
+{
+    SECURITY_ATTRIBUTES security;
+    memset(&security, 0, sizeof(security));
+    security.nLength = sizeof(security);
+    security.bInheritHandle = TRUE;
+    return CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &security,
+                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+}
+
+static bool readCommandOutput(HANDLE file, std::string &output, bool &truncated, std::string &error)
+{
+    output.clear();
+    truncated = false;
+    SetLastError(NO_ERROR);
+    if (SetFilePointer(file, 0, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER &&
+        GetLastError() != NO_ERROR) {
+        error = "Could not rewind compiler output.";
+        return false;
+    }
+    char buffer[4096];
+    for (;;) {
+        if (output.size() > COMMAND_OUTPUT_LIMIT) {
+            break;
+        }
+        size_t remaining = COMMAND_OUTPUT_LIMIT + 1 - output.size();
+        DWORD chunk = remaining < sizeof(buffer) ? (DWORD)remaining : (DWORD)sizeof(buffer);
+        DWORD count = 0;
+        if (!ReadFile(file, buffer, chunk, &count, NULL)) {
+            error = "Could not read compiler output.";
+            return false;
+        }
+        if (count == 0) {
+            break;
+        }
+        output.append(buffer, (size_t)count);
+    }
+    if (output.size() > COMMAND_OUTPUT_LIMIT) {
+        output.resize(COMMAND_OUTPUT_LIMIT);
+        truncated = true;
+    }
+    return true;
+}
+
+static std::string formatCommandResult(const std::string &commandLine, const std::string &cwd,
+                                       bool timedOut, bool haveExitCode, DWORD exitCode,
+                                       const std::string &stdoutText, bool stdoutTruncated,
+                                       const std::string &stderrText, bool stderrTruncated)
+{
+    std::string result = "Command: ";
+    result += commandLine;
+    result += "\nWorking directory: ";
+    result += cwd;
+    result += "\nTimed out: ";
+    result += timedOut ? "yes\n" : "no\n";
+    if (haveExitCode) {
+        char number[32];
+        sprintf(number, "%lu", (unsigned long)exitCode);
+        result += "Exit code: ";
+        result += number;
+        result += "\n";
+    } else {
+        result += "Exit code: unavailable\n";
+    }
+    result += "Stdout";
+    if (stdoutTruncated) {
+        result += " (truncated)";
+    }
+    result += ":\n";
+    if (stdoutText.empty()) {
+        result += "(empty)\n";
+    } else {
+        result += stdoutText;
+        if (stdoutText[stdoutText.size() - 1] != '\n') {
+            result += "\n";
+        }
+    }
+    result += "Stderr";
+    if (stderrTruncated) {
+        result += " (truncated)";
+    }
+    result += ":\n";
+    if (stderrText.empty()) {
+        result += "(empty)\n";
+    } else {
+        result += stderrText;
+        if (stderrText[stderrText.size() - 1] != '\n') {
+            result += "\n";
+        }
+    }
+    return result;
+}
+
+static bool runCommandTool(const std::string &arguments, const std::string &workspaceRoot,
+                           std::string &result, std::string &error)
+{
+    std::string executable;
+    if (!toolArgumentString(arguments, "executable", executable)) {
+        error = "run_command requires executable.";
+        return false;
+    }
+    std::vector<std::string> args;
+    if (!toolArgumentStringArray(arguments, "args", args, error)) {
+        return false;
+    }
+    std::string cwdArgument;
+    bool cwdPresent = false;
+    if (!toolOptionalStringArgument(arguments, "cwd", cwdArgument, cwdPresent, error)) {
+        return false;
+    }
+    std::string cwd = workspaceRoot;
+    if (cwdPresent) {
+        std::string fullCwd;
+        std::string relativeCwd;
+        if (!resolveToolPathWithRelative(cwdArgument, workspaceRoot, fullCwd, relativeCwd, error)) {
+            return false;
+        }
+        if (!resolveWorkspaceDirectory(fullCwd, cwd, error)) {
+            return false;
+        }
+    }
+    int timeoutMs = 0;
+    if (!toolTimeoutArgument(arguments, timeoutMs, error)) {
+        return false;
+    }
+    bool dryRun = false;
+    if (!toolDryRunArgument(arguments, dryRun, error)) {
+        return false;
+    }
+    std::string resolvedExecutable;
+    if (!resolveCompilerExecutable(executable, workspaceRoot, resolvedExecutable, error)) {
+        return false;
+    }
+    std::string commandLine;
+    if (!buildCommandLine(resolvedExecutable, args, commandLine, error)) {
+        return false;
+    }
+    if (dryRun) {
+        result = "Dry run: would execute ";
+        result += commandLine;
+        result += " in ";
+        result += cwd;
+        result += ".";
+        return true;
+    }
+
+    CommandResources resources;
+    char tempDirectory[1024];
+    DWORD tempLength = GetTempPathA((DWORD)sizeof(tempDirectory), tempDirectory);
+    if (tempLength == 0 || tempLength >= sizeof(tempDirectory)) {
+        error = "Could not determine the temporary directory.";
+        return false;
+    }
+    if (!createCommandTempFile(tempDirectory, resources.stdoutPath, resources.stdoutFile, error) ||
+        !createCommandTempFile(tempDirectory, resources.stderrPath, resources.stderrFile, error)) {
+        return false;
+    }
+    resources.stdinFile = createCommandNullInput();
+    if (resources.stdinFile == NULL || resources.stdinFile == INVALID_HANDLE_VALUE) {
+        error = "Could not redirect compiler input.";
+        return false;
+    }
+
+    std::vector<char> commandLineBuffer(commandLine.begin(), commandLine.end());
+    commandLineBuffer.push_back('\0');
+    STARTUPINFOA startup;
+    memset(&startup, 0, sizeof(startup));
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    startup.wShowWindow = SW_HIDE;
+    startup.hStdInput = resources.stdinFile;
+    startup.hStdOutput = resources.stdoutFile;
+    startup.hStdError = resources.stderrFile;
+    PROCESS_INFORMATION processInfo;
+    memset(&processInfo, 0, sizeof(processInfo));
+    if (!CreateProcessA(resolvedExecutable.c_str(), &commandLineBuffer[0], NULL, NULL, TRUE,
+                        CREATE_NO_WINDOW, NULL, cwd.c_str(), &startup, &processInfo)) {
+        DWORD processError = GetLastError();
+        char message[160];
+        sprintf(message, "Could not start compiler (Win32 error %lu).", (unsigned long)processError);
+        error = message;
+        return false;
+    }
+    resources.process = processInfo.hProcess;
+    resources.thread = processInfo.hThread;
+
+    DWORD waitResult = WaitForSingleObject(resources.process, (DWORD)timeoutMs);
+    bool timedOut = false;
+    if (waitResult == WAIT_TIMEOUT) {
+        timedOut = true;
+        if (!TerminateProcess(resources.process, 1)) {
+            error = "Could not stop timed-out compiler.";
+            return false;
+        }
+        if (WaitForSingleObject(resources.process, 5000) != WAIT_OBJECT_0) {
+            error = "Compiler did not stop after timeout.";
+            return false;
+        }
+    } else if (waitResult != WAIT_OBJECT_0) {
+        error = "Could not wait for compiler.";
+        return false;
+    }
+    DWORD exitCode = 0;
+    if (!GetExitCodeProcess(resources.process, &exitCode)) {
+        error = "Could not read compiler exit code.";
+        return false;
+    }
+    std::string stdoutText;
+    std::string stderrText;
+    bool stdoutTruncated = false;
+    bool stderrTruncated = false;
+    if (!readCommandOutput(resources.stdoutFile, stdoutText, stdoutTruncated, error) ||
+        !readCommandOutput(resources.stderrFile, stderrText, stderrTruncated, error)) {
+        return false;
+    }
+    result = formatCommandResult(commandLine, cwd, timedOut, true, exitCode,
+                                 stdoutText, stdoutTruncated, stderrText, stderrTruncated);
+    return true;
+}
+
 static bool executeHarnessTool(const ToolCall &call, const std::string &workspaceRoot,
                                std::string &result, std::string &error)
 {
     if (call.name == "get_os_version") {
         return getOsVersionTool(result, error);
+    }
+    if (call.name == "run_command") {
+        return runCommandTool(call.arguments, workspaceRoot, result, error);
     }
     bool dryRun = false;
     bool mutation = call.name == "edit_file" || call.name == "create_file" ||
@@ -2083,6 +2617,7 @@ static std::string toolDefinitionsJson()
     tools += ",{\"type\":\"function\",\"function\":{\"name\":\"create_directory\",\"description\":\"Create a directory and any missing parent directories. Fails if the path already exists. Set dry_run to true to validate without creating.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}}}";
     tools += ",{\"type\":\"function\",\"function\":{\"name\":\"delete_file\",\"description\":\"Delete a file using a path relative to the workspace directory. Set dry_run to true to validate without deleting.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}}}";
     tools += ",{\"type\":\"function\",\"function\":{\"name\":\"delete_directory\",\"description\":\"Delete an empty directory using a path relative to the workspace directory. Fails if the directory is not empty. Set dry_run to true to validate without deleting.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}}}";
+    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"run_command\",\"description\":\"Run an allowlisted compiler directly without a shell. Only gcc/g++ are allowed. args is an array of literal strings; pipes, redirection, and shell operators are not supported. Optional cwd is workspace-relative. timeout_ms defaults to 60000 and is capped at 300000. Set dry_run to validate without executing.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"executable\":{\"type\":\"string\",\"enum\":[\"gcc\",\"gcc.exe\",\"g++\",\"g++.exe\"]},\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":300000},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"executable\"]}}}";
     tools += ",{\"type\":\"function\",\"function\":{\"name\":\"get_os_version\",\"description\":\"Return the Windows version and guidance for text-file line endings. Call before editing files on legacy Windows.\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}";
     tools += "]";
     return tools;

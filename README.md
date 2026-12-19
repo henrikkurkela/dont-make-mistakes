@@ -30,6 +30,7 @@ The harness is written in C++98 and uses Winsock 1.1, avoiding modern Windows AP
   - `delete_file`
   - `delete_directory`
   - `get_os_version`
+  - `run_command` (restricted to `gcc`/`g++`, with no shell)
 - Automatic tool-call loop: the model can inspect and change workspace files, receive tool results, and continue until it gives a final answer
 - Optional token-based autocompaction of older conversation history
 - Token usage statistics with `/stats`
@@ -38,7 +39,7 @@ The harness is written in C++98 and uses Winsock 1.1, avoiding modern Windows AP
 - CRLF line-ending normalization for text file writes
 - Workspace-confined file paths and protection for local config files
 
-Automatic file tools require an endpoint that supports OpenAI-compatible function calling.
+Automatic file and command tools require an endpoint that supports OpenAI-compatible function calling.
 
 ## Requirements
 
@@ -122,7 +123,7 @@ Precedence: command line > environment variables > `config.txt` > defaults.
 
 Set `auto_compact_context_limit` to a positive token threshold to enable automatic compaction. Before requests, the harness uses Basalt's `/apply-template` and `/api/extra/tokencount` APIs to count the exact rendered prompt. When the count reaches the threshold, it asks the model to summarize older history in bounded chunks, retains recent user turns and their tool-call sequences, and continues. At most one compaction is attempted per chat turn; the threshold is a trigger rather than a hard context cap. Omitting the key or setting it to `0` disables compaction.
 
-## File tools
+## File and command tools
 
 File tools use paths relative to the selected workspace directory, not the executable directory. Absolute paths and parent-directory traversal are rejected. `config.txt` and `agents.md` are blocked to avoid exposing local configuration.
 
@@ -138,8 +139,11 @@ File tools use paths relative to the selected workspace directory, not the execu
 - `delete_file`: delete a file. Use carefully; deletion is permanent.
 - `delete_directory`: delete an empty directory. It fails if the directory is not empty or is the workspace directory.
 - `get_os_version`: report the Windows version and text-file line-ending guidance.
+- `run_command`: run an allowlisted compiler directly, without a shell.
 
-All mutating file tools accept `dry_run=true` to validate the operation without changing anything. Text writes normalize line breaks to CRLF and use a temporary file plus replacement to reduce the risk of corrupting the original. Text file tools currently accept files up to 4 MiB.
+All mutating file tools and `run_command` accept `dry_run=true` to validate the operation without changing anything. Text writes normalize line breaks to CRLF and use a temporary file plus replacement to reduce the risk of corrupting the original. Text file tools currently accept files up to 4 MiB.
+
+`run_command` accepts `executable` (`gcc`, `gcc.exe`, `g++`, or `g++.exe`), an optional `args` array of strings, an optional workspace-relative `cwd`, `timeout_ms` (default `60000`, maximum `300000`), and `dry_run`. It invokes the compiler directly without a shell; pipes, redirection, and shell operators are rejected. Compiler binaries in the workspace or current directory are rejected. Output is capped at 64 KiB per stream, and nonzero exits and timeouts are returned to the model. Compiler commands can still modify files, so use dry runs and backups.
 
 Keep backups or version control around important files, especially when using `edit_file`, `move_file`, `delete_file`, or `delete_directory`.
 

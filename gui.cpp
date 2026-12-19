@@ -560,7 +560,8 @@ static std::string GuiHelpText()
            "Use the up and down arrow keys to recall input.\n"
            "File tools: list_directory, search_files, file_info, read_file, edit_file,\n"
            "create_file, move_file, copy_file, create_directory, delete_file, delete_directory,\n"
-           "get_os_version. Mutating file tools accept dry_run=true.\n";
+           "get_os_version, run_command (allowlisted gcc/g++ only; no shell).\n"
+           "File tools and run_command accept dry_run=true.\n";
 }
 
 static void GuiRequestClose(GuiState *state)
