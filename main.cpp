@@ -22,11 +22,11 @@ static void printUsage(FILE *out, const char *program)
 {
     fprintf(out, "Usage: %s [-h host] [-p port] [-r path] [-m model] [prompt]\n", program);
     fprintf(out, "Interactive chat: type a message and press Enter; ESC quits.\n");
-    fprintf(out, "Config: config.txt in the current directory; keys: api_key, model, host, port, path.\n");
+    fprintf(out, "Config: config.txt in the current directory; keys: api_key, model, host, port, path, max_tool_rounds.\n");
     fprintf(out, "System prompt: optional agents.md in the current directory.\n");
     fprintf(out, "Precedence: command line > environment > config.txt > defaults.\n");
     fprintf(out, "Environment: OPENAI_API_KEY and OPENAI_MODEL override config.txt.\n");
-    fprintf(out, "Defaults: host=192.168.1.106, port=9931, path=/v1/chat/completions.\n");
+    fprintf(out, "Defaults: host=192.168.1.106, port=9931, path=/v1/chat/completions, max_tool_rounds=32.\n");
 }
 
 static std::string lowerCopy(const std::string &value)
@@ -62,6 +62,17 @@ static bool parsePort(const std::string &value, int &port)
     return true;
 }
 
+static bool parseToolRoundLimit(const std::string &value, int &limit)
+{
+    char *end = NULL;
+    long parsed = strtol(value.c_str(), &end, 10);
+    if (end == value.c_str() || *end != '\0' || parsed < 1 || parsed > 1000) {
+        return false;
+    }
+    limit = (int)parsed;
+    return true;
+}
+
 static std::string lineError(int lineNumber, const std::string &message)
 {
     char number[32];
@@ -74,7 +85,8 @@ static std::string lineError(int lineNumber, const std::string &message)
 }
 
 static bool loadConfig(const char *fileName, std::string &host, int &port, std::string &path,
-                       std::string &model, std::string &apiKey, std::string &error)
+                       std::string &model, std::string &apiKey, int &maxToolRounds,
+                       std::string &error)
 {
     FILE *file = fopen(fileName, "rb");
     if (file == NULL) {
@@ -116,6 +128,12 @@ static bool loadConfig(const char *fileName, std::string &host, int &port, std::
             model = value;
         } else if (key == "api_key") {
             apiKey = value;
+        } else if (key == "max_tool_rounds") {
+            if (!parseToolRoundLimit(value, maxToolRounds)) {
+                error = lineError(lineNumber, "invalid max_tool_rounds (expected 1-1000).");
+                valid = false;
+                break;
+            }
         } else {
             error = lineError(lineNumber, "unknown key.");
             valid = false;
@@ -620,13 +638,22 @@ static bool writeToolFile(const std::string &fullPath, const std::string &conten
         return false;
     }
     DWORD attributes = GetFileAttributesA(fullPath.c_str());
-    bool moveSucceeded = attributes == INVALID_FILE_ATTRIBUTES ?
-        MoveFileA(tempPath.c_str(), fullPath.c_str()) :
-        MoveFileExA(tempPath.c_str(), fullPath.c_str(), MOVEFILE_REPLACE_EXISTING);
-    if (!moveSucceeded) {
+    bool replaceSucceeded;
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        replaceSucceeded = MoveFileA(tempPath.c_str(), fullPath.c_str()) != 0;
+    } else {
+        replaceSucceeded = CopyFileA(tempPath.c_str(), fullPath.c_str(), FALSE) != 0;
+    }
+    if (!replaceSucceeded) {
+        DWORD replaceError = GetLastError();
         DeleteFileA(tempPath.c_str());
-        error = "Could not replace file.";
+        char errorBuffer[96];
+        sprintf(errorBuffer, "Could not replace file (Win32 error %lu).", (unsigned long)replaceError);
+        error = errorBuffer;
         return false;
+    }
+    if (attributes != INVALID_FILE_ATTRIBUTES) {
+        DeleteFileA(tempPath.c_str());
     }
     return true;
 }
@@ -1814,7 +1841,7 @@ static bool performRequestJson(const std::string &host, int port, const std::str
 static bool chatTurn(const std::string &host, int port, const std::string &path,
                      const std::string &apiKey, const std::string &model,
                      const std::string &systemPrompt, std::vector<ChatMessage> &history,
-                     const std::string &prompt, std::string &error)
+                     const std::string &prompt, int maxToolRounds, std::string &error)
 {
     std::vector<ChatMessage> messages = history;
     ChatMessage userMessage;
@@ -1822,7 +1849,7 @@ static bool chatTurn(const std::string &host, int port, const std::string &path,
     userMessage.content = prompt;
     messages.push_back(userMessage);
 
-    for (int round = 0; round < 8; ++round) {
+    for (int round = 0; round < maxToolRounds; ++round) {
         std::string json = buildRequestJson(model, systemPrompt, messages);
         std::string body;
         int status = 0;
@@ -1969,8 +1996,9 @@ int main(int argc, char **argv)
     std::string path = "/v1/chat/completions";
     std::string model;
     std::string apiKey;
+    int maxToolRounds = 32;
     std::string configError;
-    if (!loadConfig("config.txt", host, port, path, model, apiKey, configError)) {
+    if (!loadConfig("config.txt", host, port, path, model, apiKey, maxToolRounds, configError)) {
         fprintf(stderr, "%s\n", configError.c_str());
         return 2;
     }
@@ -2092,7 +2120,7 @@ int main(int argc, char **argv)
     printf("Chat with %s. Press ESC to quit. Type /help for commands.\n", model.c_str());
     if (!initialPrompt.empty()) {
         std::string error;
-        if (!chatTurn(host, port, path, apiKey, model, systemPrompt, history, initialPrompt, error)) {
+        if (!chatTurn(host, port, path, apiKey, model, systemPrompt, history, initialPrompt, maxToolRounds, error)) {
             fprintf(stderr, "%s\n", error.c_str());
         }
     }
@@ -2133,7 +2161,7 @@ int main(int argc, char **argv)
             continue;
         }
         std::string error;
-        if (!chatTurn(host, port, path, apiKey, model, systemPrompt, history, input, error)) {
+        if (!chatTurn(host, port, path, apiKey, model, systemPrompt, history, input, maxToolRounds, error)) {
             fprintf(stderr, "%s\n", error.c_str());
         }
     }

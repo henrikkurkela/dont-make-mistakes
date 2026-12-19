@@ -70,11 +70,12 @@ Running from the project directory lets the harness find `config.txt` and `agent
 host=192.168.1.106
 port=9931
 path=/v1/chat/completions
+max_tool_rounds=32
 model=your-model-name
 api_key=your-api-key
 ```
 
-Supported keys are `host`, `port`, `path`, `model`, and `api_key`.
+Supported keys are `host`, `port`, `path`, `model`, `api_key`, and `max_tool_rounds`. The tool-round limit defaults to `32` and must be between `1` and `1000`.
 
 Environment variables `OPENAI_MODEL` and `OPENAI_API_KEY` can override the file values. Command-line options override both:
 
