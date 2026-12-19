@@ -27,6 +27,7 @@ The harness is written in C++98 and uses Winsock 1.1, avoiding modern Windows AP
   - `copy_file`
   - `create_directory`
   - `delete_file`
+  - `delete_directory`
   - `get_os_version`
 - Automatic tool-call loop: the model can inspect and change workspace files, receive tool results, and continue until it gives a final answer
 - Dry-run validation and atomic text-file writes for safer file changes
@@ -104,11 +105,12 @@ File tools use paths relative to the harness working directory. Absolute paths a
 - `copy_file`: copy a file using `source_path` and `destination_path` without overwriting an existing destination.
 - `create_directory`: create a directory and any missing parent directories. It fails if the path already exists.
 - `delete_file`: delete a file. Use carefully; deletion is permanent.
+- `delete_directory`: delete an empty directory. It fails if the directory is not empty or is the harness directory.
 - `get_os_version`: report the Windows version and text-file line-ending guidance.
 
 All mutating file tools accept `dry_run=true` to validate the operation without changing anything. Text writes normalize line breaks to CRLF and use a temporary file plus replacement to reduce the risk of corrupting the original. Text file tools currently accept files up to 4 MiB.
 
-Keep backups or version control around important files, especially when using `edit_file`, `move_file`, or `delete_file`.
+Keep backups or version control around important files, especially when using `edit_file`, `move_file`, `delete_file`, or `delete_directory`.
 
 ## Interactive commands
 

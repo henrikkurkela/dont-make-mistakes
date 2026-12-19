@@ -769,6 +769,27 @@ static bool deleteToolFile(const std::string &fullPath, bool dryRun, std::string
     return true;
 }
 
+static bool deleteDirectoryTool(const std::string &fullPath, bool dryRun, std::string &error)
+{
+    DWORD attributes = GetFileAttributesA(fullPath.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        error = "Directory does not exist.";
+        return false;
+    }
+    if ((attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        error = "Path is not a directory.";
+        return false;
+    }
+    if (dryRun) {
+        return true;
+    }
+    if (!RemoveDirectoryA(fullPath.c_str())) {
+        error = "Could not delete directory.";
+        return false;
+    }
+    return true;
+}
+
 static bool moveToolFile(const std::string &sourcePath, const std::string &destinationPath,
                          bool dryRun, std::string &error)
 {
@@ -1170,7 +1191,8 @@ static void printChatHelp()
     printf("  /quit     Quit the harness.\n");
     printf("Use the up and down arrow keys to recall input.\n");
     printf("File tools: list_directory, search_files, file_info, read_file, edit_file,\n");
-    printf("create_file, move_file, copy_file, create_directory, delete_file, get_os_version.\n");
+    printf("create_file, move_file, copy_file, create_directory, delete_file, delete_directory,\n");
+    printf("get_os_version.\n");
     printf("Mutating file tools accept dry_run=true to validate without changing files.\n");
 }
 
@@ -1572,7 +1594,8 @@ static bool executeHarnessTool(const ToolCall &call, std::string &result, std::s
     bool dryRun = false;
     bool mutation = call.name == "edit_file" || call.name == "create_file" ||
                     call.name == "delete_file" || call.name == "move_file" ||
-                    call.name == "copy_file" || call.name == "create_directory";
+                    call.name == "copy_file" || call.name == "create_directory" ||
+                    call.name == "delete_directory";
     if (mutation && !toolDryRunArgument(call.arguments, dryRun, error)) {
         return false;
     }
@@ -1694,6 +1717,19 @@ static bool executeHarnessTool(const ToolCall &call, std::string &result, std::s
         result += ".";
         return true;
     }
+    if (call.name == "delete_directory") {
+        if (relativePath == ".") {
+            error = "Cannot delete the harness directory.";
+            return false;
+        }
+        if (!deleteDirectoryTool(fullPath, dryRun, error)) {
+            return false;
+        }
+        result = dryRun ? "Dry run: would delete directory " : "Deleted directory ";
+        result += path;
+        result += ".";
+        return true;
+    }
     error = "Unknown tool: ";
     error += call.name;
     return false;
@@ -1712,6 +1748,7 @@ static std::string toolDefinitionsJson()
     tools += ",{\"type\":\"function\",\"function\":{\"name\":\"copy_file\",\"description\":\"Copy a file without overwriting an existing destination. Set dry_run to true to validate without copying.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"source_path\":{\"type\":\"string\"},\"destination_path\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"source_path\",\"destination_path\"]}}}";
     tools += ",{\"type\":\"function\",\"function\":{\"name\":\"create_directory\",\"description\":\"Create a directory and any missing parent directories. Fails if the path already exists. Set dry_run to true to validate without creating.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}}}";
     tools += ",{\"type\":\"function\",\"function\":{\"name\":\"delete_file\",\"description\":\"Delete a file using a path relative to the harness directory. Set dry_run to true to validate without deleting.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}}}";
+    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"delete_directory\",\"description\":\"Delete an empty directory using a path relative to the harness directory. Fails if the directory is not empty. Set dry_run to true to validate without deleting.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}}}";
     tools += ",{\"type\":\"function\",\"function\":{\"name\":\"get_os_version\",\"description\":\"Return the Windows version and guidance for text-file line endings. Call before editing files on legacy Windows.\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}";
     tools += "]";
     return tools;
