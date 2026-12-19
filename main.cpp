@@ -27,7 +27,7 @@ static void printUsage(FILE *out, const char *program)
     fprintf(out, "System prompt: optional agents.md in the current directory.\n");
     fprintf(out, "Precedence: command line > environment > config.txt > defaults.\n");
     fprintf(out, "Environment: OPENAI_API_KEY and OPENAI_MODEL override config.txt.\n");
-    fprintf(out, "Defaults: host=192.168.1.106, port=9931, path=/v1/chat/completions, max_tool_rounds=32,\n");
+    fprintf(out, "Defaults: host=example.invalid, port=9931, path=/v1/chat/completions, max_tool_rounds=32,\n");
     fprintf(out, "auto_compact_context_limit=0 (disabled).\n");
 }
 
@@ -2294,7 +2294,7 @@ static void readChatInput(std::string &input, bool &quit,
 
 int main(int argc, char **argv)
 {
-    std::string host = "192.168.1.106";
+    std::string host = "example.invalid";
     int port = 9931;
     std::string path = "/v1/chat/completions";
     std::string model;

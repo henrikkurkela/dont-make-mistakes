@@ -1,6 +1,6 @@
 # Don't Make Mistakes
 
-A small local-model chat harness for Windows 98 and other Windows 9x systems.
+A simple local network OpenAI endpoint compatible harness for Windows 9x based computers. Fully vibe coded with Mistral 5 NemoChonk Nano. Tested with Windows 98SE installed on 86box virtual machine.
 
 The name is a joke on prompt engineering: instead of asking a model to "don't make mistakes", this project gives it a small, careful set of tools and lets it get on with the job.
 
@@ -43,7 +43,7 @@ Automatic file tools require an endpoint that supports OpenAI-compatible functio
 
 - Windows 9x, including Windows 98 Second Edition
 - An OpenAI-compatible HTTP endpoint; autocompaction additionally requires Basalt's template and tokenization APIs
-- Dev-C++/MinGW at `C:\Dev-cpp` for building
+- A MinGW GCC toolchain with compiler, linker, make, and runtime libraries; Dev-C++ is optional
 - A model name and API key for the endpoint
 
 ## Setup
@@ -51,11 +51,17 @@ Automatic file tools require an endpoint that supports OpenAI-compatible functio
 1. Copy `config.example.txt` to `config.txt`.
 2. Fill in `model` and `api_key`, and adjust `host`, `port`, and `path` if needed.
 3. Optionally copy `agents.example.md` to `agents.md` and add a system prompt.
-4. Build from this directory:
+4. Build from this directory using your MinGW toolchain:
 
    ```bat
-   C:\Dev-cpp\bin\mingw32-make.exe
+   mingw32-make.exe
    ```
+
+   If your MinGW directory differs from the Makefile default, override it:
+   ```bat
+   mingw32-make.exe MINGW_DIR=C:/path/to/mingw
+   ```
+   `GCC_DIR` is detected from the compiler and can also be overridden.
 
 5. Run the harness from this directory:
 
@@ -70,7 +76,7 @@ Running from the project directory lets the harness find `config.txt` and `agent
 `config.txt` uses `key=value` lines:
 
 ```text
-host=192.168.1.106
+host=example.invalid
 port=9931
 path=/v1/chat/completions
 max_tool_rounds=32
@@ -80,6 +86,8 @@ api_key=your-api-key
 ```
 
 Supported keys are `host`, `port`, `path`, `model`, `api_key`, `max_tool_rounds`, and `auto_compact_context_limit`. The tool-round limit defaults to `32` and must be between `1` and `1000`. The autocompaction limit defaults to `0` (disabled) and accepts values from `0` through `1048576` tokens.
+
+`host` must be an address reachable from the Windows 9x machine. `example.invalid` is a non-resolving placeholder; replace it with your endpoint's hostname or IP address. `127.0.0.1` only works when the endpoint runs on that same machine.
 
 Environment variables `OPENAI_MODEL` and `OPENAI_API_KEY` can override the file values. Command-line options override both:
 
