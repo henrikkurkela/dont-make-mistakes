@@ -1315,10 +1315,10 @@ static void printChatHelp()
 {
     printColoredText(stdout, CONSOLE_COLOR_HEADING, "Commands:\n");
     printf("  /help     Show this help.\n");
-    printf("  /clear    Clear the conversation and screen.\n");
+    printf("  /clear    Clear conversation, screen, and current-session usage.\n");
     printf("  /history  Show the conversation history.\n");
     printf("  /compact  Compact the conversation history.\n");
-    printf("  /stats    Show token usage.\n");
+    printf("  /stats    Show response, session, and total usage.\n");
     printf("  /quit     Quit the harness.\n");
     printf("Use the up and down arrow keys to recall input.\n");
     printColoredText(stdout, CONSOLE_COLOR_HEADING, "File tools: ");
@@ -1355,7 +1355,8 @@ static void printConversationHistory(const std::vector<ChatMessage> &history)
     }
 }
 
-static void printTokenStats(const TokenUsage &lastUsage, const TokenUsage &totalUsage)
+static void printTokenStats(const TokenUsage &lastUsage, const TokenUsage &sessionUsage,
+                            const TokenUsage &totalUsage)
 {
     if (lastUsage.present) {
         printf("Last response: prompt=%lu completion=%lu total=%lu tokens\n",
@@ -1364,12 +1365,19 @@ static void printTokenStats(const TokenUsage &lastUsage, const TokenUsage &total
     } else {
         printf("Last response: token usage unavailable.\n");
     }
+    if (sessionUsage.present) {
+        printf("Current session: prompt=%lu completion=%lu total=%lu tokens\n",
+               (unsigned long)sessionUsage.promptTokens, (unsigned long)sessionUsage.completionTokens,
+               (unsigned long)sessionUsage.totalTokens);
+    } else {
+        printf("Current session: no token usage recorded.\n");
+    }
     if (totalUsage.present) {
-        printf("Session total: prompt=%lu completion=%lu total=%lu tokens\n",
+        printf("Total: prompt=%lu completion=%lu total=%lu tokens\n",
                (unsigned long)totalUsage.promptTokens, (unsigned long)totalUsage.completionTokens,
                (unsigned long)totalUsage.totalTokens);
     } else {
-        printf("Session total: no token usage recorded.\n");
+        printf("Total: no token usage recorded.\n");
     }
 }
 
@@ -1662,11 +1670,16 @@ static bool extractTokenUsage(const std::string &body, TokenUsage &usage)
     return true;
 }
 
-static void recordTokenUsage(const std::string &body, TokenUsage &lastUsage, TokenUsage &totalUsage)
+static void recordTokenUsage(const std::string &body, TokenUsage &lastUsage,
+                             TokenUsage &sessionUsage, TokenUsage &totalUsage)
 {
     TokenUsage responseUsage;
     if (extractTokenUsage(body, responseUsage)) {
         lastUsage = responseUsage;
+        sessionUsage.promptTokens += responseUsage.promptTokens;
+        sessionUsage.completionTokens += responseUsage.completionTokens;
+        sessionUsage.totalTokens += responseUsage.totalTokens;
+        sessionUsage.present = true;
         totalUsage.promptTokens += responseUsage.promptTokens;
         totalUsage.completionTokens += responseUsage.completionTokens;
         totalUsage.totalTokens += responseUsage.totalTokens;
@@ -2160,7 +2173,7 @@ static size_t compactionChunkLength(const std::string &text, size_t start, size_
 static bool compactMessages(const std::string &host, int port, const std::string &path,
                             const std::string &apiKey, const std::string &model,
                             std::vector<ChatMessage> &messages, bool &compacted,
-                            TokenUsage &lastUsage, TokenUsage &totalUsage,
+                            TokenUsage &lastUsage, TokenUsage &sessionUsage, TokenUsage &totalUsage,
                             std::string &error)
 {
     compacted = false;
@@ -2215,7 +2228,7 @@ static bool compactMessages(const std::string &host, int port, const std::string
         if (!performCompactionRequest(host, port, apiKey, path, request, body, error)) {
             return false;
         }
-        recordTokenUsage(body, lastUsage, totalUsage);
+        recordTokenUsage(body, lastUsage, sessionUsage, totalUsage);
         std::string nextSummary;
         if (!extractAssistantContent(body, nextSummary) || nextSummary.empty()) {
             error = "Could not generate a conversation summary.";
@@ -2239,7 +2252,7 @@ static bool chatTurn(const std::string &host, int port, const std::string &path,
                      const std::string &systemPrompt, std::vector<ChatMessage> &history,
                      const std::string &prompt, int maxToolRounds,
                      int autoCompactContextLimit, TokenUsage &lastUsage,
-                     TokenUsage &totalUsage, std::string &error)
+                     TokenUsage &sessionUsage, TokenUsage &totalUsage, std::string &error)
 {
     std::vector<ChatMessage> messages = history;
     ChatMessage userMessage;
@@ -2258,7 +2271,7 @@ static bool chatTurn(const std::string &host, int port, const std::string &path,
             if (tokenCount >= (size_t)autoCompactContextLimit) {
                 compactionAttempted = true;
                 bool compacted = false;
-                if (!compactMessages(host, port, path, apiKey, model, messages, compacted, lastUsage, totalUsage, error)) {
+                if (!compactMessages(host, port, path, apiKey, model, messages, compacted, lastUsage, sessionUsage, totalUsage, error)) {
                     return false;
                 }
                 if (compacted) {
@@ -2286,7 +2299,7 @@ static bool chatTurn(const std::string &host, int port, const std::string &path,
             return false;
         }
 
-        recordTokenUsage(body, lastUsage, totalUsage);
+        recordTokenUsage(body, lastUsage, sessionUsage, totalUsage);
 
         std::vector<ToolCall> calls;
         std::string rawMessage;
@@ -2544,13 +2557,14 @@ int main(int argc, char **argv)
     std::vector<ChatMessage> history;
     std::vector<std::string> inputHistory;
     TokenUsage lastUsage;
+    TokenUsage sessionUsage;
     TokenUsage totalUsage;
     setConsoleColor(stdout, CONSOLE_COLOR_HEADING);
     printf("Chat with %s. Press ESC to quit. Type /help for commands.\n", model.c_str());
     resetConsoleColor(stdout);
     if (!initialPrompt.empty()) {
         std::string error;
-        if (!chatTurn(host, port, path, apiKey, model, systemPrompt, history, initialPrompt, maxToolRounds, autoCompactContextLimit, lastUsage, totalUsage, error)) {
+        if (!chatTurn(host, port, path, apiKey, model, systemPrompt, history, initialPrompt, maxToolRounds, autoCompactContextLimit, lastUsage, sessionUsage, totalUsage, error)) {
             printError(error);
         }
     }
@@ -2576,6 +2590,9 @@ int main(int argc, char **argv)
         }
         if (input == "/clear") {
             history.clear();
+            lastUsage = TokenUsage();
+            sessionUsage = TokenUsage();
+            sessionUsage.present = true;
             system("cls");
             continue;
         }
@@ -2586,7 +2603,7 @@ int main(int argc, char **argv)
         if (input == "/compact") {
             std::string error;
             bool compacted = false;
-            if (!compactMessages(host, port, path, apiKey, model, history, compacted, lastUsage, totalUsage, error)) {
+            if (!compactMessages(host, port, path, apiKey, model, history, compacted, lastUsage, sessionUsage, totalUsage, error)) {
                 printError(error);
             } else if (compacted) {
                 printf("[compact]\n");
@@ -2597,7 +2614,7 @@ int main(int argc, char **argv)
             continue;
         }
         if (input == "/stats") {
-            printTokenStats(lastUsage, totalUsage);
+            printTokenStats(lastUsage, sessionUsage, totalUsage);
             fflush(stdout);
             continue;
         }
@@ -2609,7 +2626,7 @@ int main(int argc, char **argv)
             continue;
         }
         std::string error;
-        if (!chatTurn(host, port, path, apiKey, model, systemPrompt, history, input, maxToolRounds, autoCompactContextLimit, lastUsage, totalUsage, error)) {
+        if (!chatTurn(host, port, path, apiKey, model, systemPrompt, history, input, maxToolRounds, autoCompactContextLimit, lastUsage, sessionUsage, totalUsage, error)) {
             printError(error);
         }
     }

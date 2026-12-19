@@ -130,10 +130,10 @@ Keep backups or version control around important files, especially when using `e
 ## Interactive commands
 
 - `/help`: show commands and available file tools.
-- `/clear`: clear the conversation history and screen.
+- `/clear`: clear the conversation history and screen, and reset current-session token usage.
 - `/history`: show the conversation history.
 - `/compact`: manually compact the current conversation history using the same model-based summarization as autocompaction.
-- `/stats`: show the last chat response’s prompt, completion, and total tokens, plus cumulative session totals.
+- `/stats`: show the last chat response’s prompt, completion, and total tokens, current-session usage since the last `/clear`, and cumulative total usage.
 - `/quit`: quit the harness.
 
 Use the up and down arrow keys to recall submitted input. ESC also quits.
