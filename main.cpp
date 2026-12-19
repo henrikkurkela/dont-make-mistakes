@@ -1198,6 +1198,7 @@ static void printChatHelp()
     printf("  /help     Show this help.\n");
     printf("  /clear    Clear the conversation and screen.\n");
     printf("  /history  Show the conversation history.\n");
+    printf("  /compact  Compact the conversation history.\n");
     printf("  /quit     Quit the harness.\n");
     printf("Use the up and down arrow keys to recall input.\n");
     printf("File tools: list_directory, search_files, file_info, read_file, edit_file,\n");
@@ -2392,6 +2393,19 @@ int main(int argc, char **argv)
         }
         if (input == "/history") {
             printConversationHistory(history);
+            continue;
+        }
+        if (input == "/compact") {
+            std::string error;
+            bool compacted = false;
+            if (!compactMessages(host, port, path, apiKey, model, history, compacted, error)) {
+                fprintf(stderr, "%s\n", error.c_str());
+            } else if (compacted) {
+                printf("[compact]\n");
+            } else {
+                printf("Nothing to compact.\n");
+            }
+            fflush(stdout);
             continue;
         }
         if (input == "/quit") {

@@ -123,6 +123,7 @@ Keep backups or version control around important files, especially when using `e
 - `/help`: show commands and available file tools.
 - `/clear`: clear the conversation history and screen.
 - `/history`: show the conversation history.
+- `/compact`: manually compact the current conversation history using the same model-based summarization as autocompaction.
 - `/quit`: quit the harness.
 
 Use the up and down arrow keys to recall submitted input. ESC also quits.
