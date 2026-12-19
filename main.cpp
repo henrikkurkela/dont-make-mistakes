@@ -7,6 +7,7 @@
 #include <ctype.h>
 #include <string>
 #include <vector>
+#include <algorithm>
 #include <conio.h>
 
 #ifndef CP_UTF8
@@ -447,7 +448,16 @@ static bool containsLineBreak(const std::string &value)
     return value.find('\r') != std::string::npos || value.find('\n') != std::string::npos;
 }
 
-static bool resolveToolPath(const std::string &input, std::string &fullPath, std::string &error)
+static bool isProtectedToolName(const std::string &name)
+{
+    std::string base = lowerCopy(name);
+    while (!base.empty() && (base[base.size() - 1] == ' ' || base[base.size() - 1] == '.')) {
+        base.erase(base.size() - 1);
+    }
+    return base == "config.txt" || base == "agents.md";
+}
+
+static bool normalizeToolPath(const std::string &input, std::string &normalized, std::string &error)
 {
     if (input.empty()) {
         error = "Path is required.";
@@ -457,32 +467,64 @@ static bool resolveToolPath(const std::string &input, std::string &fullPath, std
         error = "Use a relative path inside the harness directory.";
         return false;
     }
-    std::string normalized = input;
-    for (size_t i = 0; i < normalized.size(); ++i) {
-        if (normalized[i] == '/') {
-            normalized[i] = '\\';
+    std::string separated = input;
+    for (size_t i = 0; i < separated.size(); ++i) {
+        if (separated[i] == '/') {
+            separated[i] = '\\';
         }
     }
+    std::vector<std::string> segments;
     size_t segmentStart = 0;
-    while (segmentStart <= normalized.size()) {
-        size_t slash = normalized.find('\\', segmentStart);
-        std::string segment = slash == std::string::npos ? normalized.substr(segmentStart) :
-                              normalized.substr(segmentStart, slash - segmentStart);
-        if (segment == "..") {
+    while (segmentStart <= separated.size()) {
+        size_t slash = separated.find('\\', segmentStart);
+        std::string segment = slash == std::string::npos ? separated.substr(segmentStart) :
+                              separated.substr(segmentStart, slash - segmentStart);
+        bool dotsAndSpaces = !segment.empty();
+        for (size_t i = 0; i < segment.size(); ++i) {
+            if (segment[i] != '.' && segment[i] != ' ') {
+                dotsAndSpaces = false;
+                break;
+            }
+        }
+        if (dotsAndSpaces && segment != ".") {
             error = "Parent paths are not allowed.";
             return false;
+        }
+        if (!segment.empty() && segment != ".") {
+            segments.push_back(segment);
         }
         if (slash == std::string::npos) {
             break;
         }
         segmentStart = slash + 1;
     }
-    size_t lastSlash = normalized.find_last_of('\\');
-    std::string base = lowerCopy(lastSlash == std::string::npos ? normalized : normalized.substr(lastSlash + 1));
-    if (base == "config.txt" || base == "agents.md") {
-        error = "Local config files cannot be accessed by file tools.";
+    normalized.clear();
+    for (size_t i = 0; i < segments.size(); ++i) {
+        if (i > 0) {
+            normalized += "\\";
+        }
+        normalized += segments[i];
+    }
+    if (normalized.empty()) {
+        normalized = ".";
+    }
+    for (size_t i = 0; i < segments.size(); ++i) {
+        if (isProtectedToolName(segments[i])) {
+            error = "Local config files cannot be accessed by file tools.";
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool resolveToolPathWithRelative(const std::string &input, std::string &fullPath,
+                                        std::string &relativePath, std::string &error)
+{
+    std::string normalized;
+    if (!normalizeToolPath(input, normalized, error)) {
         return false;
     }
+    relativePath = normalized;
     char currentDirectory[1024];
     DWORD length = GetCurrentDirectoryA((DWORD)sizeof(currentDirectory), currentDirectory);
     if (length == 0 || length >= sizeof(currentDirectory)) {
@@ -495,6 +537,12 @@ static bool resolveToolPath(const std::string &input, std::string &fullPath, std
     }
     fullPath += normalized;
     return true;
+}
+
+static bool resolveToolPath(const std::string &input, std::string &fullPath, std::string &error)
+{
+    std::string relativePath;
+    return resolveToolPathWithRelative(input, fullPath, relativePath, error);
 }
 
 static bool readToolFile(const std::string &fullPath, std::string &content, std::string &error)
@@ -535,18 +583,49 @@ static bool writeToolFile(const std::string &fullPath, const std::string &conten
         error = "File is too large.";
         return false;
     }
-    FILE *file = fopen(fullPath.c_str(), "wb");
-    if (file == NULL) {
-        error = "Could not open file for writing.";
+    std::string tempPath;
+    HANDLE tempFile = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        char suffix[64];
+        sprintf(suffix, ".dmm-tmp-%lu-%d", (unsigned long)GetCurrentProcessId(), attempt);
+        tempPath = fullPath + suffix;
+        tempFile = CreateFileA(tempPath.c_str(), GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                               FILE_ATTRIBUTE_NORMAL, NULL);
+        if (tempFile != INVALID_HANDLE_VALUE) {
+            break;
+        }
+        if (GetLastError() != ERROR_ALREADY_EXISTS) {
+            error = "Could not create a temporary file.";
+            return false;
+        }
+    }
+    if (tempFile == INVALID_HANDLE_VALUE) {
+        error = "Could not create a temporary file.";
         return false;
     }
-    size_t written = 0;
+    bool writeSucceeded = true;
     if (!content.empty()) {
-        written = fwrite(content.data(), 1, content.size(), file);
+        DWORD written = 0;
+        if (!WriteFile(tempFile, content.data(), (DWORD)content.size(), &written, NULL) ||
+            written != content.size()) {
+            writeSucceeded = false;
+        }
     }
-    int closeResult = fclose(file);
-    if ((!content.empty() && written != content.size()) || closeResult != 0) {
+    if (!CloseHandle(tempFile)) {
+        writeSucceeded = false;
+    }
+    if (!writeSucceeded) {
+        DeleteFileA(tempPath.c_str());
         error = "Could not write file.";
+        return false;
+    }
+    DWORD attributes = GetFileAttributesA(fullPath.c_str());
+    bool moveSucceeded = attributes == INVALID_FILE_ATTRIBUTES ?
+        MoveFileA(tempPath.c_str(), fullPath.c_str()) :
+        MoveFileExA(tempPath.c_str(), fullPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+    if (!moveSucceeded) {
+        DeleteFileA(tempPath.c_str());
+        error = "Could not replace file.";
         return false;
     }
     return true;
@@ -577,7 +656,7 @@ static bool toolFileExists(const std::string &fullPath)
 }
 
 static bool editToolFile(const std::string &fullPath, const std::string &oldString,
-                         const std::string &newString, std::string &error)
+                         const std::string &newString, bool dryRun, std::string &error)
 {
     std::string content;
     if (!readToolFile(fullPath, content, error)) {
@@ -590,6 +669,13 @@ static bool editToolFile(const std::string &fullPath, const std::string &oldStri
         if (!normalizedOld.empty()) {
             error = "old_string was not found in the empty file.";
             return false;
+        }
+        if (normalizedNew.size() > 4 * 1024 * 1024) {
+            error = "File is too large.";
+            return false;
+        }
+        if (dryRun) {
+            return true;
         }
         return writeToolFile(fullPath, normalizedNew, error);
     }
@@ -607,20 +693,48 @@ static bool editToolFile(const std::string &fullPath, const std::string &oldStri
         return false;
     }
     content.replace(first, normalizedOld.size(), normalizedNew);
+    if (content.size() > 4 * 1024 * 1024) {
+        error = "File is too large.";
+        return false;
+    }
+    if (dryRun) {
+        return true;
+    }
     return writeToolFile(fullPath, content, error);
 }
 
-static bool createToolFile(const std::string &fullPath, const std::string &content, std::string &error)
+static bool createToolFile(const std::string &fullPath, const std::string &content, bool dryRun,
+                           std::string &error)
 {
     if (toolFileExists(fullPath)) {
         error = "File already exists; use edit_file.";
         return false;
     }
-    return writeToolFile(fullPath, normalizeLineBreaks(content), error);
+    std::string normalizedContent = normalizeLineBreaks(content);
+    if (normalizedContent.size() > 4 * 1024 * 1024) {
+        error = "File is too large.";
+        return false;
+    }
+    if (dryRun) {
+        return true;
+    }
+    return writeToolFile(fullPath, normalizedContent, error);
 }
 
-static bool deleteToolFile(const std::string &fullPath, std::string &error)
+static bool deleteToolFile(const std::string &fullPath, bool dryRun, std::string &error)
 {
+    DWORD attributes = GetFileAttributesA(fullPath.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        error = "File does not exist.";
+        return false;
+    }
+    if ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        error = "Path is not a file.";
+        return false;
+    }
+    if (dryRun) {
+        return true;
+    }
     if (!DeleteFileA(fullPath.c_str())) {
         error = "Could not delete file.";
         return false;
@@ -629,7 +743,7 @@ static bool deleteToolFile(const std::string &fullPath, std::string &error)
 }
 
 static bool moveToolFile(const std::string &sourcePath, const std::string &destinationPath,
-                         std::string &error)
+                         bool dryRun, std::string &error)
 {
     DWORD sourceAttributes = GetFileAttributesA(sourcePath.c_str());
     if (sourceAttributes == INVALID_FILE_ATTRIBUTES) {
@@ -644,8 +758,326 @@ static bool moveToolFile(const std::string &sourcePath, const std::string &desti
         error = "Destination already exists.";
         return false;
     }
+    if (dryRun) {
+        return true;
+    }
     if (!MoveFileA(sourcePath.c_str(), destinationPath.c_str())) {
         error = "Could not move or rename file.";
+        return false;
+    }
+    return true;
+}
+
+static std::string joinToolPath(const std::string &base, const std::string &name)
+{
+    if (base.empty() || base == ".") {
+        return name;
+    }
+    if (base[base.size() - 1] == '\\' || base[base.size() - 1] == '/') {
+        return base + name;
+    }
+    return base + "\\" + name;
+}
+
+static std::string formatFileSize(DWORD low, DWORD high)
+{
+    double size = (double)high * 4294967296.0 + (double)low;
+    char number[64];
+    sprintf(number, "%.0f", size);
+    return std::string(number);
+}
+
+struct ToolDirectoryEntry
+{
+    std::string name;
+    bool directory;
+    DWORD sizeLow;
+    DWORD sizeHigh;
+};
+
+static bool toolDirectoryEntryLess(const ToolDirectoryEntry &left, const ToolDirectoryEntry &right)
+{
+    return lowerCopy(left.name) < lowerCopy(right.name);
+}
+
+static bool isReparseToolEntry(DWORD attributes)
+{
+#ifdef FILE_ATTRIBUTE_REPARSE_POINT
+    return (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+#else
+    (void)attributes;
+    return false;
+#endif
+}
+
+static bool listDirectoryTool(const std::string &fullPath, std::string &result, std::string &error)
+{
+    DWORD attributes = GetFileAttributesA(fullPath.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        error = "Directory does not exist.";
+        return false;
+    }
+    if ((attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        error = "Path is not a directory.";
+        return false;
+    }
+    std::string pattern = joinToolPath(fullPath, "*");
+    WIN32_FIND_DATAA data;
+    HANDLE findHandle = FindFirstFileA(pattern.c_str(), &data);
+    if (findHandle == INVALID_HANDLE_VALUE) {
+        if (GetLastError() == ERROR_FILE_NOT_FOUND) {
+            result = "(empty directory)";
+            return true;
+        }
+        error = "Could not list directory.";
+        return false;
+    }
+    std::vector<ToolDirectoryEntry> entries;
+    bool truncated = false;
+    DWORD findError = ERROR_NO_MORE_FILES;
+    for (;;) {
+        std::string name = data.cFileName;
+        if (name != "." && name != "..") {
+            if (entries.size() >= 200) {
+                truncated = true;
+                break;
+            }
+            ToolDirectoryEntry entry;
+            entry.name = name;
+            entry.directory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            entry.sizeLow = data.nFileSizeLow;
+            entry.sizeHigh = data.nFileSizeHigh;
+            entries.push_back(entry);
+        }
+        if (!FindNextFileA(findHandle, &data)) {
+            findError = GetLastError();
+            break;
+        }
+    }
+    FindClose(findHandle);
+    if (!truncated && findError != ERROR_NO_MORE_FILES) {
+        error = "Could not list directory.";
+        return false;
+    }
+    std::sort(entries.begin(), entries.end(), toolDirectoryEntryLess);
+    result.clear();
+    for (size_t i = 0; i < entries.size(); ++i) {
+        if (entries[i].directory) {
+            result += "D ";
+            result += entries[i].name;
+            result += "\\\n";
+        } else {
+            result += "F ";
+            result += entries[i].name;
+            result += " (";
+            result += formatFileSize(entries[i].sizeLow, entries[i].sizeHigh);
+            result += " bytes)\n";
+        }
+    }
+    if (result.empty()) {
+        result = "(empty directory)";
+    }
+    if (truncated) {
+        result += "... (showing first 200 entries)\n";
+    }
+    return true;
+}
+
+static bool fileInfoTool(const std::string &fullPath, std::string &result, std::string &error)
+{
+    DWORD attributes = GetFileAttributesA(fullPath.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        error = "Path does not exist.";
+        return false;
+    }
+    bool directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    result = directory ? "Type: directory\n" : "Type: file\n";
+    if (!directory) {
+        HANDLE file = CreateFileA(fullPath.c_str(), FILE_READ_ATTRIBUTES,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                                  FILE_ATTRIBUTE_NORMAL, NULL);
+        if (file != INVALID_HANDLE_VALUE) {
+            DWORD high = 0;
+            SetLastError(NO_ERROR);
+            DWORD low = GetFileSize(file, &high);
+            if (low == INVALID_FILE_SIZE && GetLastError() != NO_ERROR) {
+                CloseHandle(file);
+                error = "Could not inspect file size.";
+                return false;
+            }
+            CloseHandle(file);
+            result += "Size: ";
+            result += formatFileSize(low, high);
+            result += " bytes\n";
+        } else {
+            result += "Size: unknown\n";
+        }
+    }
+    result += "Read-only: ";
+    result += (attributes & FILE_ATTRIBUTE_READONLY) != 0 ? "yes\n" : "no\n";
+    result += "Hidden: ";
+    result += (attributes & FILE_ATTRIBUTE_HIDDEN) != 0 ? "yes\n" : "no\n";
+    result += "System: ";
+    result += (attributes & FILE_ATTRIBUTE_SYSTEM) != 0 ? "yes\n" : "no\n";
+    return true;
+}
+
+static bool searchFilesRecursive(const std::string &fullDirectory, const std::string &relativeDirectory,
+                                 const std::string &query, int depth, size_t &visited,
+                                 std::vector<std::string> &matches, bool &truncated,
+                                 std::string &error)
+{
+    if (matches.size() >= 100 || visited >= 1000 || depth > 32) {
+        truncated = true;
+        return true;
+    }
+    ++visited;
+    std::string pattern = joinToolPath(fullDirectory, "*");
+    WIN32_FIND_DATAA data;
+    HANDLE findHandle = FindFirstFileA(pattern.c_str(), &data);
+    if (findHandle == INVALID_HANDLE_VALUE) {
+        if (GetLastError() == ERROR_FILE_NOT_FOUND) {
+            return true;
+        }
+        error = "Could not search directory.";
+        return false;
+    }
+    DWORD findError = ERROR_NO_MORE_FILES;
+    for (;;) {
+        std::string name = data.cFileName;
+        if (name != "." && name != ".." && !isProtectedToolName(name) &&
+            lowerCopy(name) != ".git") {
+            std::string fullChild = joinToolPath(fullDirectory, name);
+            std::string relativeChild = joinToolPath(relativeDirectory, name);
+            if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                if (!isReparseToolEntry(data.dwFileAttributes) &&
+                    !searchFilesRecursive(fullChild, relativeChild, query, depth + 1, visited,
+                                          matches, truncated, error)) {
+                    FindClose(findHandle);
+                    return false;
+                }
+            } else if (lowerCopy(name).find(query) != std::string::npos) {
+                matches.push_back(relativeChild);
+                if (matches.size() >= 100) {
+                    truncated = true;
+                    FindClose(findHandle);
+                    return true;
+                }
+            }
+        }
+        if (matches.size() >= 100 || visited >= 1000 || depth > 32) {
+            truncated = true;
+            FindClose(findHandle);
+            return true;
+        }
+        if (!FindNextFileA(findHandle, &data)) {
+            findError = GetLastError();
+            break;
+        }
+    }
+    FindClose(findHandle);
+    if (findError != ERROR_NO_MORE_FILES) {
+        error = "Could not search directory.";
+        return false;
+    }
+    return true;
+}
+
+static bool searchFilesTool(const std::string &fullPath, const std::string &relativePath,
+                            const std::string &query, std::string &result, std::string &error)
+{
+    DWORD attributes = GetFileAttributesA(fullPath.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        error = "Directory does not exist.";
+        return false;
+    }
+    if ((attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        error = "Path is not a directory.";
+        return false;
+    }
+    if (query.empty()) {
+        error = "Search query is required.";
+        return false;
+    }
+    std::vector<std::string> matches;
+    bool truncated = false;
+    size_t visited = 0;
+    std::string lowercaseQuery = lowerCopy(query);
+    if (!searchFilesRecursive(fullPath, relativePath, lowercaseQuery, 0, visited, matches,
+                              truncated, error)) {
+        return false;
+    }
+    std::sort(matches.begin(), matches.end());
+    result.clear();
+    for (size_t i = 0; i < matches.size(); ++i) {
+        result += matches[i];
+        result += "\n";
+    }
+    if (result.empty()) {
+        result = "(no matching files)";
+    }
+    if (truncated) {
+        result += "... (search limit reached)\n";
+    }
+    return true;
+}
+
+static bool copyToolFile(const std::string &sourcePath, const std::string &destinationPath,
+                         bool dryRun, std::string &error)
+{
+    DWORD sourceAttributes = GetFileAttributesA(sourcePath.c_str());
+    if (sourceAttributes == INVALID_FILE_ATTRIBUTES) {
+        error = "Source file does not exist.";
+        return false;
+    }
+    if ((sourceAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        error = "Source path is not a file.";
+        return false;
+    }
+    if (toolFileExists(destinationPath)) {
+        error = "Destination already exists.";
+        return false;
+    }
+    if (dryRun) {
+        return true;
+    }
+    if (!CopyFileA(sourcePath.c_str(), destinationPath.c_str(), TRUE)) {
+        error = "Could not copy file.";
+        return false;
+    }
+    return true;
+}
+
+static bool createDirectoryTool(const std::string &fullPath, bool dryRun, std::string &error)
+{
+    DWORD attributes = GetFileAttributesA(fullPath.c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES) {
+        error = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ? "Directory already exists." :
+                "Path already exists and is not a directory.";
+        return false;
+    }
+    std::string parent = fullPath;
+    size_t slash = parent.find_last_of("\\/");
+    if (slash != std::string::npos) {
+        std::string parentPath = parent.substr(0, slash);
+        bool driveRoot = parentPath.size() == 2 && parentPath[1] == ':';
+        if (!driveRoot && parentPath != fullPath) {
+            DWORD parentAttributes = GetFileAttributesA(parentPath.c_str());
+            if (parentAttributes == INVALID_FILE_ATTRIBUTES) {
+                if (!createDirectoryTool(parentPath, dryRun, error)) {
+                    return false;
+                }
+            } else if ((parentAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                error = "Parent path is not a directory.";
+                return false;
+            }
+        }
+    }
+    if (dryRun) {
+        return true;
+    }
+    if (!CreateDirectoryA(fullPath.c_str(), NULL)) {
+        error = "Could not create directory.";
         return false;
     }
     return true;
@@ -701,6 +1133,38 @@ struct ToolCall
     std::string name;
     std::string arguments;
 };
+
+static void printChatHelp()
+{
+    printf("Commands:\n");
+    printf("  /help     Show this help.\n");
+    printf("  /clear    Clear the conversation and screen.\n");
+    printf("  /history  Show the conversation history.\n");
+    printf("  /quit     Quit the harness.\n");
+    printf("Use the up and down arrow keys to recall input.\n");
+    printf("File tools: list_directory, search_files, file_info, read_file, edit_file,\n");
+    printf("create_file, move_file, copy_file, create_directory, delete_file, get_os_version.\n");
+    printf("Mutating file tools accept dry_run=true to validate without changing files.\n");
+}
+
+static void printConversationHistory(const std::vector<ChatMessage> &history)
+{
+    if (history.empty()) {
+        printf("(no conversation history)\n");
+        return;
+    }
+    for (size_t i = 0; i < history.size(); ++i) {
+        char number[32];
+        sprintf(number, "%lu", (unsigned long)(i + 1));
+        printf("[%s] %s: ", number, history[i].role.c_str());
+        if (!history[i].rawJson.empty()) {
+            writeConsoleText(stdout, history[i].rawJson);
+        } else {
+            writeConsoleText(stdout, history[i].content);
+        }
+        fputc('\n', stdout);
+    }
+}
 
 static int hexDigitValue(char c)
 {
@@ -1049,17 +1513,48 @@ static bool toolArgumentString(const std::string &arguments, const std::string &
     return parseJsonString(arguments, position, value);
 }
 
+static bool toolDryRunArgument(const std::string &arguments, bool &dryRun, std::string &error)
+{
+    dryRun = false;
+    size_t position = findJsonField(arguments, 0, arguments.size(), "dry_run");
+    if (position == std::string::npos) {
+        return true;
+    }
+    size_t end = findJsonValueEnd(arguments, position);
+    if (end == std::string::npos) {
+        error = "Invalid dry_run argument.";
+        return false;
+    }
+    std::string value = arguments.substr(position, end - position);
+    if (value == "true") {
+        dryRun = true;
+        return true;
+    }
+    if (value == "false") {
+        return true;
+    }
+    error = "dry_run must be true or false.";
+    return false;
+}
+
 static bool executeHarnessTool(const ToolCall &call, std::string &result, std::string &error)
 {
     if (call.name == "get_os_version") {
         return getOsVersionTool(result, error);
     }
-    if (call.name == "move_file") {
+    bool dryRun = false;
+    bool mutation = call.name == "edit_file" || call.name == "create_file" ||
+                    call.name == "delete_file" || call.name == "move_file" ||
+                    call.name == "copy_file" || call.name == "create_directory";
+    if (mutation && !toolDryRunArgument(call.arguments, dryRun, error)) {
+        return false;
+    }
+    if (call.name == "move_file" || call.name == "copy_file") {
         std::string sourcePath;
         std::string destinationPath;
         if (!toolArgumentString(call.arguments, "source_path", sourcePath) ||
             !toolArgumentString(call.arguments, "destination_path", destinationPath)) {
-            error = "move_file requires source_path and destination_path.";
+            error = call.name + " requires source_path and destination_path.";
             return false;
         }
         std::string fullSourcePath;
@@ -1068,10 +1563,18 @@ static bool executeHarnessTool(const ToolCall &call, std::string &result, std::s
             !resolveToolPath(destinationPath, fullDestinationPath, error)) {
             return false;
         }
-        if (!moveToolFile(fullSourcePath, fullDestinationPath, error)) {
+        bool succeeded = call.name == "move_file" ?
+            moveToolFile(fullSourcePath, fullDestinationPath, dryRun, error) :
+            copyToolFile(fullSourcePath, fullDestinationPath, dryRun, error);
+        if (!succeeded) {
             return false;
         }
-        result = "Moved ";
+        if (dryRun) {
+            result = "Dry run: would ";
+            result += call.name == "move_file" ? "move " : "copy ";
+        } else {
+            result = call.name == "move_file" ? "Moved " : "Copied ";
+        }
         result += sourcePath;
         result += " to ";
         result += destinationPath;
@@ -1084,8 +1587,32 @@ static bool executeHarnessTool(const ToolCall &call, std::string &result, std::s
         return false;
     }
     std::string fullPath;
-    if (!resolveToolPath(path, fullPath, error)) {
+    std::string relativePath;
+    if (!resolveToolPathWithRelative(path, fullPath, relativePath, error)) {
         return false;
+    }
+    if (call.name == "list_directory") {
+        return listDirectoryTool(fullPath, result, error);
+    }
+    if (call.name == "search_files") {
+        std::string query;
+        if (!toolArgumentString(call.arguments, "query", query)) {
+            error = "search_files requires query.";
+            return false;
+        }
+        return searchFilesTool(fullPath, relativePath, query, result, error);
+    }
+    if (call.name == "file_info") {
+        return fileInfoTool(fullPath, result, error);
+    }
+    if (call.name == "create_directory") {
+        if (!createDirectoryTool(fullPath, dryRun, error)) {
+            return false;
+        }
+        result = dryRun ? "Dry run: would create directory " : "Created directory ";
+        result += path;
+        result += ".";
+        return true;
     }
     if (call.name == "read_file") {
         std::string content;
@@ -1106,13 +1633,13 @@ static bool executeHarnessTool(const ToolCall &call, std::string &result, std::s
             error = "edit_file requires old_string and new_string.";
             return false;
         }
-        if (!editToolFile(fullPath, oldString, newString, error)) {
+        if (!editToolFile(fullPath, oldString, newString, dryRun, error)) {
             if (!toolFileExists(fullPath)) {
                 error = "File does not exist; use create_file.";
             }
             return false;
         }
-        result = "Updated ";
+        result = dryRun ? "Dry run: would update " : "Updated ";
         result += path;
         result += ".";
         return true;
@@ -1123,22 +1650,19 @@ static bool executeHarnessTool(const ToolCall &call, std::string &result, std::s
             error = "create_file requires content.";
             return false;
         }
-        if (!createToolFile(fullPath, content, error)) {
+        if (!createToolFile(fullPath, content, dryRun, error)) {
             return false;
         }
-        result = "Created ";
+        result = dryRun ? "Dry run: would create " : "Created ";
         result += path;
         result += ".";
         return true;
     }
     if (call.name == "delete_file") {
-        if (!deleteToolFile(fullPath, error)) {
-            if (!toolFileExists(fullPath)) {
-                error = "File does not exist.";
-            }
+        if (!deleteToolFile(fullPath, dryRun, error)) {
             return false;
         }
-        result = "Deleted ";
+        result = dryRun ? "Dry run: would delete " : "Deleted ";
         result += path;
         result += ".";
         return true;
@@ -1151,11 +1675,16 @@ static bool executeHarnessTool(const ToolCall &call, std::string &result, std::s
 static std::string toolDefinitionsJson()
 {
     std::string tools = "[";
-    tools += "{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read a text file using a path relative to the harness directory. config.txt and agents.md are blocked.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}";
-    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"description\":\"Replace exactly one occurrence of old_string in a text file. For an empty file, use an empty old_string and put initial content in new_string. Line breaks are normalized to CRLF.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_string\":{\"type\":\"string\"},\"new_string\":{\"type\":\"string\"}},\"required\":[\"path\",\"old_string\",\"new_string\"]}}}";
-    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"create_file\",\"description\":\"Create a new text file with the supplied content. Fails if the file already exists. Line breaks are normalized to CRLF.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}}";
-    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"move_file\",\"description\":\"Move or rename a file using paths relative to the harness directory. Fails if the source does not exist or the destination already exists. config.txt and agents.md are blocked.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"source_path\":{\"type\":\"string\"},\"destination_path\":{\"type\":\"string\"}},\"required\":[\"source_path\",\"destination_path\"]}}}";
-    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"delete_file\",\"description\":\"Delete a file using a path relative to the harness directory. Use carefully.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}";
+    tools += "{\"type\":\"function\",\"function\":{\"name\":\"list_directory\",\"description\":\"List files and directories using a path relative to the harness directory. Returns at most 200 sorted entries.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}";
+    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"search_files\",\"description\":\"Recursively search file names for a case-insensitive substring. Returns at most 100 workspace-relative matches and skips config files and .git.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"}},\"required\":[\"path\",\"query\"]}}}";
+    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"file_info\",\"description\":\"Return the type, size, and basic attributes of a file or directory.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}";
+    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read a text file using a path relative to the harness directory. config.txt and agents.md are blocked.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}";
+    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"description\":\"Replace exactly one occurrence of old_string in a text file. For an empty file, use an empty old_string and put initial content in new_string. Line breaks are normalized to CRLF. Set dry_run to true to validate without writing.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_string\":{\"type\":\"string\"},\"new_string\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"old_string\",\"new_string\"]}}}";
+    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"create_file\",\"description\":\"Create a new text file with the supplied content. Fails if the file already exists. Line breaks are normalized to CRLF. Set dry_run to true to validate without writing.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"content\"]}}}";
+    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"move_file\",\"description\":\"Move or rename a file using paths relative to the harness directory. Fails if the source does not exist or the destination already exists. Set dry_run to true to validate without moving.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"source_path\":{\"type\":\"string\"},\"destination_path\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"source_path\",\"destination_path\"]}}}";
+    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"copy_file\",\"description\":\"Copy a file without overwriting an existing destination. Set dry_run to true to validate without copying.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"source_path\":{\"type\":\"string\"},\"destination_path\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"source_path\",\"destination_path\"]}}}";
+    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"create_directory\",\"description\":\"Create a directory and any missing parent directories. Fails if the path already exists. Set dry_run to true to validate without creating.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}}}";
+    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"delete_file\",\"description\":\"Delete a file using a path relative to the harness directory. Set dry_run to true to validate without deleting.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}}}";
     tools += ",{\"type\":\"function\",\"function\":{\"name\":\"get_os_version\",\"description\":\"Return the Windows version and guidance for text-file line endings. Call before editing files on legacy Windows.\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}";
     tools += "]";
     return tools;
@@ -1358,10 +1887,32 @@ static bool chatTurn(const std::string &host, int port, const std::string &path,
     return false;
 }
 
-static void readChatInput(std::string &input, bool &quit)
+static void redrawChatInput(const std::string &input, size_t &displayedLength)
+{
+    fputs("\r> ", stdout);
+    if (!input.empty()) {
+        fwrite(input.data(), 1, input.size(), stdout);
+    }
+    if (displayedLength > input.size()) {
+        for (size_t i = input.size(); i < displayedLength; ++i) {
+            fputc(' ', stdout);
+        }
+        for (size_t i = input.size(); i < displayedLength; ++i) {
+            fputs("\b", stdout);
+        }
+    }
+    displayedLength = input.size();
+    fflush(stdout);
+}
+
+static void readChatInput(std::string &input, bool &quit,
+                          const std::vector<std::string> &inputHistory)
 {
     input.clear();
     quit = false;
+    size_t displayedLength = 0;
+    size_t historyIndex = inputHistory.size();
+    std::string savedInput;
     for (;;) {
         int c = _getch();
         if (c == EOF || c == 27 || c == 3) {
@@ -1376,13 +1927,28 @@ static void readChatInput(std::string &input, bool &quit)
             return;
         }
         if (c == 0 || c == 224) {
-            _getch();
+            int extended = _getch();
+            if (extended == 72 && historyIndex > 0) {
+                if (historyIndex == inputHistory.size()) {
+                    savedInput = input;
+                }
+                --historyIndex;
+                input = inputHistory[historyIndex];
+                redrawChatInput(input, displayedLength);
+            } else if (extended == 80 && historyIndex < inputHistory.size()) {
+                ++historyIndex;
+                input = historyIndex == inputHistory.size() ? savedInput : inputHistory[historyIndex];
+                redrawChatInput(input, displayedLength);
+            }
             continue;
         }
         if (c == 8) {
             if (!input.empty()) {
                 input.erase(input.size() - 1);
                 fputs("\b \b", stdout);
+                if (displayedLength > 0) {
+                    --displayedLength;
+                }
                 fflush(stdout);
             }
             continue;
@@ -1390,6 +1956,7 @@ static void readChatInput(std::string &input, bool &quit)
         if (c >= 32 && c != 127) {
             input += (char)c;
             fputc(c, stdout);
+            ++displayedLength;
             fflush(stdout);
         }
     }
@@ -1521,7 +2088,8 @@ int main(int argc, char **argv)
     }
 
     std::vector<ChatMessage> history;
-    printf("Chat with %s. Press ESC to quit.\n", model.c_str());
+    std::vector<std::string> inputHistory;
+    printf("Chat with %s. Press ESC to quit. Type /help for commands.\n", model.c_str());
     if (!initialPrompt.empty()) {
         std::string error;
         if (!chatTurn(host, port, path, apiKey, model, systemPrompt, history, initialPrompt, error)) {
@@ -1534,11 +2102,34 @@ int main(int argc, char **argv)
         fflush(stdout);
         std::string input;
         bool quit = false;
-        readChatInput(input, quit);
+        readChatInput(input, quit, inputHistory);
         if (quit) {
             break;
         }
         if (input.empty()) {
+            continue;
+        }
+        if (inputHistory.empty() || inputHistory.back() != input) {
+            inputHistory.push_back(input);
+        }
+        if (input == "/help") {
+            printChatHelp();
+            continue;
+        }
+        if (input == "/clear") {
+            history.clear();
+            system("cls");
+            continue;
+        }
+        if (input == "/history") {
+            printConversationHistory(history);
+            continue;
+        }
+        if (input == "/quit") {
+            break;
+        }
+        if (input[0] == '/') {
+            printf("Unknown command. Type /help for available commands.\n");
             continue;
         }
         std::string error;

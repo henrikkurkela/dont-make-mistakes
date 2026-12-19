@@ -17,13 +17,20 @@ The harness is written in C++98 and uses Winsock 1.1, avoiding modern Windows AP
 - Conversation history across turns
 - Optional system prompt from `agents.md`
 - Native model tool calling:
+  - `list_directory`
+  - `search_files`
+  - `file_info`
   - `read_file`
   - `edit_file`
   - `create_file`
   - `move_file`
+  - `copy_file`
+  - `create_directory`
   - `delete_file`
   - `get_os_version`
-- Automatic tool-call loop: the model can read a file, receive its contents, edit it, and continue until it gives a final answer
+- Automatic tool-call loop: the model can inspect and change workspace files, receive tool results, and continue until it gives a final answer
+- Dry-run validation and atomic text-file writes for safer file changes
+- Interactive commands and arrow-key input history
 - CRLF line-ending normalization for text file writes
 - Workspace-confined file paths and protection for local config files
 
@@ -86,16 +93,30 @@ Precedence: command line > environment variables > `config.txt` > defaults.
 
 File tools use paths relative to the harness working directory. Absolute paths and parent-directory traversal are rejected. `config.txt` and `agents.md` are blocked to avoid exposing local configuration.
 
+- `list_directory`: list a directory with `D` for directories and `F` for files. Results are sorted and limited to 200 entries.
+- `search_files`: recursively find file names containing `query` (case-insensitive). Results are workspace-relative, limited to 100 matches, and skip `config.txt`, `agents.md`, and `.git`.
+- `file_info`: report the type, size, read-only, hidden, and system attributes of a file or directory.
 - `read_file`: read a text file and return its contents.
 - `edit_file`: replace exactly one occurrence of `old_string`. For an empty file, use an empty `old_string` and put the initial content in `new_string`.
 - `create_file`: create a new text file with `content`. It fails if the file already exists.
 - `move_file`: move or rename a file using `source_path` and `destination_path`. It fails if the source does not exist or the destination already exists.
+- `copy_file`: copy a file using `source_path` and `destination_path` without overwriting an existing destination.
+- `create_directory`: create a directory and any missing parent directories. It fails if the path already exists.
 - `delete_file`: delete a file. Use carefully; deletion is permanent.
 - `get_os_version`: report the Windows version and text-file line-ending guidance.
 
-Text writes normalize line breaks to CRLF. File tools currently accept files up to 4 MiB.
+All mutating file tools accept `dry_run=true` to validate the operation without changing anything. Text writes normalize line breaks to CRLF and use a temporary file plus replacement to reduce the risk of corrupting the original. Text file tools currently accept files up to 4 MiB.
 
-Keep backups or version control around important files, especially when using `edit_file` and `delete_file`.
+Keep backups or version control around important files, especially when using `edit_file`, `move_file`, or `delete_file`.
+
+## Interactive commands
+
+- `/help`: show commands and available file tools.
+- `/clear`: clear the conversation history and screen.
+- `/history`: show the conversation history.
+- `/quit`: quit the harness.
+
+Use the up and down arrow keys to recall submitted input. ESC also quits.
 
 ## Project files
 
