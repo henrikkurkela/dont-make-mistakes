@@ -31,6 +31,7 @@ The harness is written in C++98 and uses Winsock 1.1, avoiding modern Windows AP
   - `get_os_version`
 - Automatic tool-call loop: the model can inspect and change workspace files, receive tool results, and continue until it gives a final answer
 - Optional token-based autocompaction of older conversation history
+- Token usage statistics with `/stats`
 - Dry-run validation and atomic text-file writes for safer file changes
 - Interactive commands and arrow-key input history
 - CRLF line-ending normalization for text file writes
@@ -124,6 +125,7 @@ Keep backups or version control around important files, especially when using `e
 - `/clear`: clear the conversation history and screen.
 - `/history`: show the conversation history.
 - `/compact`: manually compact the current conversation history using the same model-based summarization as autocompaction.
+- `/stats`: show the last chat response’s prompt, completion, and total tokens, plus cumulative session totals.
 - `/quit`: quit the harness.
 
 Use the up and down arrow keys to recall submitted input. ESC also quits.

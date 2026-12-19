@@ -1185,6 +1185,18 @@ struct ChatMessage
     std::string toolCallId;
 };
 
+struct TokenUsage
+{
+    size_t promptTokens;
+    size_t completionTokens;
+    size_t totalTokens;
+    bool present;
+
+    TokenUsage() : promptTokens(0), completionTokens(0), totalTokens(0), present(false)
+    {
+    }
+};
+
 struct ToolCall
 {
     std::string id;
@@ -1199,6 +1211,7 @@ static void printChatHelp()
     printf("  /clear    Clear the conversation and screen.\n");
     printf("  /history  Show the conversation history.\n");
     printf("  /compact  Compact the conversation history.\n");
+    printf("  /stats    Show token usage.\n");
     printf("  /quit     Quit the harness.\n");
     printf("Use the up and down arrow keys to recall input.\n");
     printf("File tools: list_directory, search_files, file_info, read_file, edit_file,\n");
@@ -1223,6 +1236,24 @@ static void printConversationHistory(const std::vector<ChatMessage> &history)
             writeConsoleText(stdout, history[i].content);
         }
         fputc('\n', stdout);
+    }
+}
+
+static void printTokenStats(const TokenUsage &lastUsage, const TokenUsage &totalUsage)
+{
+    if (lastUsage.present) {
+        printf("Last response: prompt=%lu completion=%lu total=%lu tokens\n",
+               (unsigned long)lastUsage.promptTokens, (unsigned long)lastUsage.completionTokens,
+               (unsigned long)lastUsage.totalTokens);
+    } else {
+        printf("Last response: token usage unavailable.\n");
+    }
+    if (totalUsage.present) {
+        printf("Session total: prompt=%lu completion=%lu total=%lu tokens\n",
+               (unsigned long)totalUsage.promptTokens, (unsigned long)totalUsage.completionTokens,
+               (unsigned long)totalUsage.totalTokens);
+    } else {
+        printf("Session total: no token usage recorded.\n");
     }
 }
 
@@ -1500,6 +1531,33 @@ static bool extractJsonUnsignedField(const std::string &text, const std::string 
     }
     value = (size_t)parsed;
     return true;
+}
+
+static bool extractTokenUsage(const std::string &body, TokenUsage &usage)
+{
+    TokenUsage parsed;
+    if (!extractJsonUnsignedField(body, "prompt_tokens", parsed.promptTokens) ||
+        !extractJsonUnsignedField(body, "completion_tokens", parsed.completionTokens) ||
+        !extractJsonUnsignedField(body, "total_tokens", parsed.totalTokens)) {
+        return false;
+    }
+    parsed.present = true;
+    usage = parsed;
+    return true;
+}
+
+static void recordTokenUsage(const std::string &body, TokenUsage &lastUsage, TokenUsage &totalUsage)
+{
+    TokenUsage responseUsage;
+    if (extractTokenUsage(body, responseUsage)) {
+        lastUsage = responseUsage;
+        totalUsage.promptTokens += responseUsage.promptTokens;
+        totalUsage.completionTokens += responseUsage.completionTokens;
+        totalUsage.totalTokens += responseUsage.totalTokens;
+        totalUsage.present = true;
+    } else {
+        lastUsage = TokenUsage();
+    }
 }
 
 static bool extractToolCalls(const std::string &body, std::vector<ToolCall> &calls, std::string &rawMessage)
@@ -1986,6 +2044,7 @@ static size_t compactionChunkLength(const std::string &text, size_t start, size_
 static bool compactMessages(const std::string &host, int port, const std::string &path,
                             const std::string &apiKey, const std::string &model,
                             std::vector<ChatMessage> &messages, bool &compacted,
+                            TokenUsage &lastUsage, TokenUsage &totalUsage,
                             std::string &error)
 {
     compacted = false;
@@ -2040,6 +2099,7 @@ static bool compactMessages(const std::string &host, int port, const std::string
         if (!performCompactionRequest(host, port, apiKey, path, request, body, error)) {
             return false;
         }
+        recordTokenUsage(body, lastUsage, totalUsage);
         std::string nextSummary;
         if (!extractAssistantContent(body, nextSummary) || nextSummary.empty()) {
             error = "Could not generate a conversation summary.";
@@ -2062,7 +2122,8 @@ static bool chatTurn(const std::string &host, int port, const std::string &path,
                      const std::string &apiKey, const std::string &model,
                      const std::string &systemPrompt, std::vector<ChatMessage> &history,
                      const std::string &prompt, int maxToolRounds,
-                     int autoCompactContextLimit, std::string &error)
+                     int autoCompactContextLimit, TokenUsage &lastUsage,
+                     TokenUsage &totalUsage, std::string &error)
 {
     std::vector<ChatMessage> messages = history;
     ChatMessage userMessage;
@@ -2081,7 +2142,7 @@ static bool chatTurn(const std::string &host, int port, const std::string &path,
             if (tokenCount >= (size_t)autoCompactContextLimit) {
                 compactionAttempted = true;
                 bool compacted = false;
-                if (!compactMessages(host, port, path, apiKey, model, messages, compacted, error)) {
+                if (!compactMessages(host, port, path, apiKey, model, messages, compacted, lastUsage, totalUsage, error)) {
                     return false;
                 }
                 if (compacted) {
@@ -2108,6 +2169,8 @@ static bool chatTurn(const std::string &host, int port, const std::string &path,
             error += ".";
             return false;
         }
+
+        recordTokenUsage(body, lastUsage, totalUsage);
 
         std::vector<ToolCall> calls;
         std::string rawMessage;
@@ -2359,10 +2422,12 @@ int main(int argc, char **argv)
 
     std::vector<ChatMessage> history;
     std::vector<std::string> inputHistory;
+    TokenUsage lastUsage;
+    TokenUsage totalUsage;
     printf("Chat with %s. Press ESC to quit. Type /help for commands.\n", model.c_str());
     if (!initialPrompt.empty()) {
         std::string error;
-        if (!chatTurn(host, port, path, apiKey, model, systemPrompt, history, initialPrompt, maxToolRounds, autoCompactContextLimit, error)) {
+        if (!chatTurn(host, port, path, apiKey, model, systemPrompt, history, initialPrompt, maxToolRounds, autoCompactContextLimit, lastUsage, totalUsage, error)) {
             fprintf(stderr, "%s\n", error.c_str());
         }
     }
@@ -2398,13 +2463,18 @@ int main(int argc, char **argv)
         if (input == "/compact") {
             std::string error;
             bool compacted = false;
-            if (!compactMessages(host, port, path, apiKey, model, history, compacted, error)) {
+            if (!compactMessages(host, port, path, apiKey, model, history, compacted, lastUsage, totalUsage, error)) {
                 fprintf(stderr, "%s\n", error.c_str());
             } else if (compacted) {
                 printf("[compact]\n");
             } else {
                 printf("Nothing to compact.\n");
             }
+            fflush(stdout);
+            continue;
+        }
+        if (input == "/stats") {
+            printTokenStats(lastUsage, totalUsage);
             fflush(stdout);
             continue;
         }
@@ -2416,7 +2486,7 @@ int main(int argc, char **argv)
             continue;
         }
         std::string error;
-        if (!chatTurn(host, port, path, apiKey, model, systemPrompt, history, input, maxToolRounds, autoCompactContextLimit, error)) {
+        if (!chatTurn(host, port, path, apiKey, model, systemPrompt, history, input, maxToolRounds, autoCompactContextLimit, lastUsage, totalUsage, error)) {
             fprintf(stderr, "%s\n", error.c_str());
         }
     }
