@@ -628,6 +628,29 @@ static bool deleteToolFile(const std::string &fullPath, std::string &error)
     return true;
 }
 
+static bool moveToolFile(const std::string &sourcePath, const std::string &destinationPath,
+                         std::string &error)
+{
+    DWORD sourceAttributes = GetFileAttributesA(sourcePath.c_str());
+    if (sourceAttributes == INVALID_FILE_ATTRIBUTES) {
+        error = "Source file does not exist.";
+        return false;
+    }
+    if ((sourceAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        error = "Source path is not a file.";
+        return false;
+    }
+    if (toolFileExists(destinationPath)) {
+        error = "Destination already exists.";
+        return false;
+    }
+    if (!MoveFileA(sourcePath.c_str(), destinationPath.c_str())) {
+        error = "Could not move or rename file.";
+        return false;
+    }
+    return true;
+}
+
 static bool getOsVersionTool(std::string &result, std::string &error)
 {
     OSVERSIONINFOA info;
@@ -1031,6 +1054,30 @@ static bool executeHarnessTool(const ToolCall &call, std::string &result, std::s
     if (call.name == "get_os_version") {
         return getOsVersionTool(result, error);
     }
+    if (call.name == "move_file") {
+        std::string sourcePath;
+        std::string destinationPath;
+        if (!toolArgumentString(call.arguments, "source_path", sourcePath) ||
+            !toolArgumentString(call.arguments, "destination_path", destinationPath)) {
+            error = "move_file requires source_path and destination_path.";
+            return false;
+        }
+        std::string fullSourcePath;
+        std::string fullDestinationPath;
+        if (!resolveToolPath(sourcePath, fullSourcePath, error) ||
+            !resolveToolPath(destinationPath, fullDestinationPath, error)) {
+            return false;
+        }
+        if (!moveToolFile(fullSourcePath, fullDestinationPath, error)) {
+            return false;
+        }
+        result = "Moved ";
+        result += sourcePath;
+        result += " to ";
+        result += destinationPath;
+        result += ".";
+        return true;
+    }
     std::string path;
     if (!toolArgumentString(call.arguments, "path", path)) {
         error = "Missing path argument.";
@@ -1107,6 +1154,7 @@ static std::string toolDefinitionsJson()
     tools += "{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read a text file using a path relative to the harness directory. config.txt and agents.md are blocked.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}";
     tools += ",{\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"description\":\"Replace exactly one occurrence of old_string in a text file. For an empty file, use an empty old_string and put initial content in new_string. Line breaks are normalized to CRLF.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_string\":{\"type\":\"string\"},\"new_string\":{\"type\":\"string\"}},\"required\":[\"path\",\"old_string\",\"new_string\"]}}}";
     tools += ",{\"type\":\"function\",\"function\":{\"name\":\"create_file\",\"description\":\"Create a new text file with the supplied content. Fails if the file already exists. Line breaks are normalized to CRLF.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}}";
+    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"move_file\",\"description\":\"Move or rename a file using paths relative to the harness directory. Fails if the source does not exist or the destination already exists. config.txt and agents.md are blocked.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"source_path\":{\"type\":\"string\"},\"destination_path\":{\"type\":\"string\"}},\"required\":[\"source_path\",\"destination_path\"]}}}";
     tools += ",{\"type\":\"function\",\"function\":{\"name\":\"delete_file\",\"description\":\"Delete a file using a path relative to the harness directory. Use carefully.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}";
     tools += ",{\"type\":\"function\",\"function\":{\"name\":\"get_os_version\",\"description\":\"Return the Windows version and guidance for text-file line endings. Call before editing files on legacy Windows.\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}";
     tools += "]";

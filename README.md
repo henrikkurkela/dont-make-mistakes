@@ -20,6 +20,7 @@ The harness is written in C++98 and uses Winsock 1.1, avoiding modern Windows AP
   - `read_file`
   - `edit_file`
   - `create_file`
+  - `move_file`
   - `delete_file`
   - `get_os_version`
 - Automatic tool-call loop: the model can read a file, receive its contents, edit it, and continue until it gives a final answer
@@ -88,6 +89,7 @@ File tools use paths relative to the harness working directory. Absolute paths a
 - `read_file`: read a text file and return its contents.
 - `edit_file`: replace exactly one occurrence of `old_string`. For an empty file, use an empty `old_string` and put the initial content in `new_string`.
 - `create_file`: create a new text file with `content`. It fails if the file already exists.
+- `move_file`: move or rename a file using `source_path` and `destination_path`. It fails if the source does not exist or the destination already exists.
 - `delete_file`: delete a file. Use carefully; deletion is permanent.
 - `get_os_version`: report the Windows version and text-file line-ending guidance.
 
