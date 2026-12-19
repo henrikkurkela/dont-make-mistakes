@@ -1922,6 +1922,10 @@ static bool performCompactionRequest(const std::string &host, int port, const st
         error = "Compaction request failed with HTTP status ";
         error += statusText;
         error += ".";
+        if (!responseBody.empty()) {
+            error += " ";
+            error += responseBody.substr(0, 1024);
+        }
         return false;
     }
     return true;
@@ -2032,7 +2036,7 @@ static bool compactMessages(const std::string &host, int port, const std::string
         input += transcript.substr(position, length);
         std::string request = buildCompactionRequestJson(model, input);
         std::string body;
-        if (!performCompactionRequest(host, port, path, apiKey, request, body, error)) {
+        if (!performCompactionRequest(host, port, apiKey, path, request, body, error)) {
             return false;
         }
         std::string nextSummary;
