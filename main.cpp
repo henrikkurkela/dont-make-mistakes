@@ -22,11 +22,13 @@ static void printUsage(FILE *out, const char *program)
 {
     fprintf(out, "Usage: %s [-h host] [-p port] [-r path] [-m model] [prompt]\n", program);
     fprintf(out, "Interactive chat: type a message and press Enter; ESC quits.\n");
-    fprintf(out, "Config: config.txt in the current directory; keys: api_key, model, host, port, path, max_tool_rounds.\n");
+    fprintf(out, "Config: config.txt in the current directory; keys: api_key, model, host, port, path, max_tool_rounds,\n");
+    fprintf(out, "auto_compact_context_limit.\n");
     fprintf(out, "System prompt: optional agents.md in the current directory.\n");
     fprintf(out, "Precedence: command line > environment > config.txt > defaults.\n");
     fprintf(out, "Environment: OPENAI_API_KEY and OPENAI_MODEL override config.txt.\n");
-    fprintf(out, "Defaults: host=192.168.1.106, port=9931, path=/v1/chat/completions, max_tool_rounds=32.\n");
+    fprintf(out, "Defaults: host=192.168.1.106, port=9931, path=/v1/chat/completions, max_tool_rounds=32,\n");
+    fprintf(out, "auto_compact_context_limit=0 (disabled).\n");
 }
 
 static std::string lowerCopy(const std::string &value)
@@ -73,6 +75,17 @@ static bool parseToolRoundLimit(const std::string &value, int &limit)
     return true;
 }
 
+static bool parseAutoCompactLimit(const std::string &value, int &limit)
+{
+    char *end = NULL;
+    long parsed = strtol(value.c_str(), &end, 10);
+    if (end == value.c_str() || *end != '\0' || parsed < 0 || parsed > 1048576) {
+        return false;
+    }
+    limit = (int)parsed;
+    return true;
+}
+
 static std::string lineError(int lineNumber, const std::string &message)
 {
     char number[32];
@@ -86,7 +99,7 @@ static std::string lineError(int lineNumber, const std::string &message)
 
 static bool loadConfig(const char *fileName, std::string &host, int &port, std::string &path,
                        std::string &model, std::string &apiKey, int &maxToolRounds,
-                       std::string &error)
+                       int &autoCompactContextLimit, std::string &error)
 {
     FILE *file = fopen(fileName, "rb");
     if (file == NULL) {
@@ -131,6 +144,12 @@ static bool loadConfig(const char *fileName, std::string &host, int &port, std::
         } else if (key == "max_tool_rounds") {
             if (!parseToolRoundLimit(value, maxToolRounds)) {
                 error = lineError(lineNumber, "invalid max_tool_rounds (expected 1-1000).");
+                valid = false;
+                break;
+            }
+        } else if (key == "auto_compact_context_limit") {
+            if (!parseAutoCompactLimit(value, autoCompactContextLimit)) {
+                error = lineError(lineNumber, "invalid auto_compact_context_limit (expected 0-1048576).");
                 valid = false;
                 break;
             }
@@ -1459,6 +1478,29 @@ static bool extractJsonStringField(const std::string &text, const std::string &f
     return parseJsonString(text, position, value);
 }
 
+static bool extractJsonUnsignedField(const std::string &text, const std::string &field, size_t &value)
+{
+    size_t position = findJsonField(text, 0, text.size(), field);
+    if (position == std::string::npos) {
+        return false;
+    }
+    size_t end = findJsonValueEnd(text, position);
+    if (end == std::string::npos) {
+        return false;
+    }
+    std::string number = text.substr(position, end - position);
+    if (number.empty() || number[0] == '-') {
+        return false;
+    }
+    char *endPointer = NULL;
+    unsigned long parsed = strtoul(number.c_str(), &endPointer, 10);
+    if (endPointer == number.c_str() || *endPointer != '\0') {
+        return false;
+    }
+    value = (size_t)parsed;
+    return true;
+}
+
 static bool extractToolCalls(const std::string &body, std::vector<ToolCall> &calls, std::string &rawMessage)
 {
     calls.clear();
@@ -1866,19 +1908,184 @@ static bool performRequestJson(const std::string &host, int port, const std::str
     return true;
 }
 
+static bool performCompactionRequest(const std::string &host, int port, const std::string &apiKey,
+                                     const std::string &path, const std::string &json,
+                                     std::string &responseBody, std::string &error)
+{
+    int status = 0;
+    if (!performRequestJson(host, port, path, apiKey, json, responseBody, status, error)) {
+        return false;
+    }
+    if (status < 200 || status >= 300) {
+        char statusText[32];
+        sprintf(statusText, "%d", status);
+        error = "Compaction request failed with HTTP status ";
+        error += statusText;
+        error += ".";
+        return false;
+    }
+    return true;
+}
+
+static bool countRequestTokens(const std::string &host, int port, const std::string &apiKey,
+                               const std::string &requestJson, size_t &tokenCount,
+                               std::string &error)
+{
+    std::string body;
+    if (!performCompactionRequest(host, port, apiKey, "/apply-template", requestJson, body, error)) {
+        return false;
+    }
+    std::string prompt;
+    if (!extractJsonStringField(body, "prompt", prompt)) {
+        error = "Could not read the rendered prompt for token counting.";
+        return false;
+    }
+    std::string tokenRequest = "{\"prompt\":\"";
+    tokenRequest += jsonEscape(prompt);
+    tokenRequest += "\"}";
+    if (!performCompactionRequest(host, port, apiKey, "/api/extra/tokencount", tokenRequest, body, error)) {
+        return false;
+    }
+    if (!extractJsonUnsignedField(body, "value", tokenCount)) {
+        error = "Could not read the token count.";
+        return false;
+    }
+    return true;
+}
+
+static std::string buildCompactionRequestJson(const std::string &model,
+                                               const std::string &transcript)
+{
+    std::string json = "{\"model\":\"";
+    json += jsonEscape(model);
+    json += "\",\"messages\":[{\"role\":\"system\",\"content\":\"Summarize the conversation and any previous summary for continuity. Preserve important facts, decisions, file paths, and tool results. Return only a concise summary.\"}";
+    json += ",{\"role\":\"user\",\"content\":\"";
+    json += jsonEscape(transcript);
+    json += "\"}],\"max_tokens\":1024,\"tool_choice\":\"none\",\"stream\":false}";
+    return json;
+}
+
+static size_t compactionChunkLength(const std::string &text, size_t start, size_t maxBytes)
+{
+    size_t remaining = text.size() - start;
+    if (remaining <= maxBytes) {
+        return remaining;
+    }
+    size_t length = maxBytes;
+    while (length > 0 && ((unsigned char)text[start + length] & 0xC0) == 0x80) {
+        --length;
+    }
+    return length == 0 ? maxBytes : length;
+}
+
+static bool compactMessages(const std::string &host, int port, const std::string &path,
+                            const std::string &apiKey, const std::string &model,
+                            std::vector<ChatMessage> &messages, bool &compacted,
+                            std::string &error)
+{
+    compacted = false;
+    size_t lastUser = std::string::npos;
+    size_t previousUser = std::string::npos;
+    for (size_t i = 0; i < messages.size(); ++i) {
+        if (messages[i].role == "user") {
+            previousUser = lastUser;
+            lastUser = i;
+        }
+    }
+    if (lastUser == std::string::npos) {
+        return true;
+    }
+    size_t keepFrom = lastUser;
+    if (previousUser != std::string::npos && previousUser > 0) {
+        keepFrom = previousUser;
+    }
+    if (keepFrom == 0) {
+        return true;
+    }
+    std::vector<ChatMessage> older(messages.begin(), messages.begin() + keepFrom);
+    std::vector<ChatMessage> recent(messages.begin() + keepFrom, messages.end());
+    std::string transcript;
+    for (size_t i = 0; i < older.size(); ++i) {
+        transcript += older[i].role;
+        transcript += ":\n";
+        if (!older[i].rawJson.empty()) {
+            transcript += older[i].rawJson;
+        } else {
+            transcript += older[i].content;
+        }
+        transcript += "\n\n";
+    }
+    if (transcript.empty()) {
+        return true;
+    }
+    std::string summary;
+    size_t position = 0;
+    const size_t maxChunkBytes = 12000;
+    while (position < transcript.size()) {
+        size_t length = compactionChunkLength(transcript, position, maxChunkBytes);
+        std::string input;
+        if (!summary.empty()) {
+            input = "Previous summary:\n";
+            input += summary;
+            input += "\n\nNext conversation chunk:\n";
+        }
+        input += transcript.substr(position, length);
+        std::string request = buildCompactionRequestJson(model, input);
+        std::string body;
+        if (!performCompactionRequest(host, port, path, apiKey, request, body, error)) {
+            return false;
+        }
+        std::string nextSummary;
+        if (!extractAssistantContent(body, nextSummary) || nextSummary.empty()) {
+            error = "Could not generate a conversation summary.";
+            return false;
+        }
+        summary = nextSummary;
+        position += length;
+    }
+    ChatMessage summaryMessage;
+    summaryMessage.role = "system";
+    summaryMessage.content = summary;
+    messages.clear();
+    messages.push_back(summaryMessage);
+    messages.insert(messages.end(), recent.begin(), recent.end());
+    compacted = true;
+    return true;
+}
+
 static bool chatTurn(const std::string &host, int port, const std::string &path,
                      const std::string &apiKey, const std::string &model,
                      const std::string &systemPrompt, std::vector<ChatMessage> &history,
-                     const std::string &prompt, int maxToolRounds, std::string &error)
+                     const std::string &prompt, int maxToolRounds,
+                     int autoCompactContextLimit, std::string &error)
 {
     std::vector<ChatMessage> messages = history;
     ChatMessage userMessage;
     userMessage.role = "user";
     userMessage.content = prompt;
     messages.push_back(userMessage);
+    bool compactionAttempted = false;
 
     for (int round = 0; round < maxToolRounds; ++round) {
         std::string json = buildRequestJson(model, systemPrompt, messages);
+        if (autoCompactContextLimit > 0 && !compactionAttempted) {
+            size_t tokenCount = 0;
+            if (!countRequestTokens(host, port, apiKey, json, tokenCount, error)) {
+                return false;
+            }
+            if (tokenCount >= (size_t)autoCompactContextLimit) {
+                compactionAttempted = true;
+                bool compacted = false;
+                if (!compactMessages(host, port, path, apiKey, model, messages, compacted, error)) {
+                    return false;
+                }
+                if (compacted) {
+                    json = buildRequestJson(model, systemPrompt, messages);
+                    printf("[autocompaction]\n");
+                    fflush(stdout);
+                }
+            }
+        }
         std::string body;
         int status = 0;
         if (!performRequestJson(host, port, path, apiKey, json, body, status, error)) {
@@ -2025,8 +2232,10 @@ int main(int argc, char **argv)
     std::string model;
     std::string apiKey;
     int maxToolRounds = 32;
+    int autoCompactContextLimit = 0;
     std::string configError;
-    if (!loadConfig("config.txt", host, port, path, model, apiKey, maxToolRounds, configError)) {
+    if (!loadConfig("config.txt", host, port, path, model, apiKey, maxToolRounds,
+                    autoCompactContextLimit, configError)) {
         fprintf(stderr, "%s\n", configError.c_str());
         return 2;
     }
@@ -2148,7 +2357,7 @@ int main(int argc, char **argv)
     printf("Chat with %s. Press ESC to quit. Type /help for commands.\n", model.c_str());
     if (!initialPrompt.empty()) {
         std::string error;
-        if (!chatTurn(host, port, path, apiKey, model, systemPrompt, history, initialPrompt, maxToolRounds, error)) {
+        if (!chatTurn(host, port, path, apiKey, model, systemPrompt, history, initialPrompt, maxToolRounds, autoCompactContextLimit, error)) {
             fprintf(stderr, "%s\n", error.c_str());
         }
     }
@@ -2189,7 +2398,7 @@ int main(int argc, char **argv)
             continue;
         }
         std::string error;
-        if (!chatTurn(host, port, path, apiKey, model, systemPrompt, history, input, maxToolRounds, error)) {
+        if (!chatTurn(host, port, path, apiKey, model, systemPrompt, history, input, maxToolRounds, autoCompactContextLimit, error)) {
             fprintf(stderr, "%s\n", error.c_str());
         }
     }

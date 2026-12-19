@@ -2,5 +2,6 @@ host=192.168.1.106
 port=9931
 path=/v1/chat/completions
 max_tool_rounds=32
+auto_compact_context_limit=0
 model=
 api_key=

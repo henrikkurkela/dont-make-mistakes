@@ -30,6 +30,7 @@ The harness is written in C++98 and uses Winsock 1.1, avoiding modern Windows AP
   - `delete_directory`
   - `get_os_version`
 - Automatic tool-call loop: the model can inspect and change workspace files, receive tool results, and continue until it gives a final answer
+- Optional token-based autocompaction of older conversation history
 - Dry-run validation and atomic text-file writes for safer file changes
 - Interactive commands and arrow-key input history
 - CRLF line-ending normalization for text file writes
@@ -40,7 +41,7 @@ Automatic file tools require an endpoint that supports OpenAI-compatible functio
 ## Requirements
 
 - Windows 9x, including Windows 98 Second Edition
-- An OpenAI-compatible HTTP endpoint
+- An OpenAI-compatible HTTP endpoint; autocompaction additionally requires Basalt's template and tokenization APIs
 - Dev-C++/MinGW at `C:\Dev-cpp` for building
 - A model name and API key for the endpoint
 
@@ -72,11 +73,12 @@ host=192.168.1.106
 port=9931
 path=/v1/chat/completions
 max_tool_rounds=32
+auto_compact_context_limit=0
 model=your-model-name
 api_key=your-api-key
 ```
 
-Supported keys are `host`, `port`, `path`, `model`, `api_key`, and `max_tool_rounds`. The tool-round limit defaults to `32` and must be between `1` and `1000`.
+Supported keys are `host`, `port`, `path`, `model`, `api_key`, `max_tool_rounds`, and `auto_compact_context_limit`. The tool-round limit defaults to `32` and must be between `1` and `1000`. The autocompaction limit defaults to `0` (disabled) and accepts values from `0` through `1048576` tokens.
 
 Environment variables `OPENAI_MODEL` and `OPENAI_API_KEY` can override the file values. Command-line options override both:
 
@@ -90,6 +92,10 @@ Environment variables `OPENAI_MODEL` and `OPENAI_API_KEY` can override the file 
 An optional command-line prompt is sent as the first message before entering interactive chat.
 
 Precedence: command line > environment variables > `config.txt` > defaults.
+
+## Autocompaction
+
+Set `auto_compact_context_limit` to a positive token threshold to enable automatic compaction. Before requests, the harness uses Basalt's `/apply-template` and `/api/extra/tokencount` APIs to count the exact rendered prompt. When the count reaches the threshold, it asks the model to summarize older history in bounded chunks, retains recent user turns and their tool-call sequences, and continues. At most one compaction is attempted per chat turn; the threshold is a trigger rather than a hard context cap. Omitting the key or setting it to `0` disables compaction.
 
 ## File tools
 
