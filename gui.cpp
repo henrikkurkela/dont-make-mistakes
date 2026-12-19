@@ -51,6 +51,7 @@ struct GuiState
     std::string apiKey;
     std::string systemPrompt;
     std::string workspace;
+    std::string compilerBin;
     int maxToolRounds;
     int autoCompactContextLimit;
     std::vector<ChatMessage> history;
@@ -67,7 +68,7 @@ struct GuiState
                  clearButton(NULL), historyButton(NULL), compactButton(NULL),
                  statsButton(NULL), helpButton(NULL), workspaceLabel(NULL),
                  workspaceEdit(NULL), workspaceButton(NULL), statusLabel(NULL), inputProc(NULL),
-                 port(9931), maxToolRounds(32), autoCompactContextLimit(0),
+                 port(9931), compilerBin("C:\\Dev-Cpp\\bin"), maxToolRounds(32), autoCompactContextLimit(0),
                  inputHistoryIndex(0), busy(false), closeAfterWork(false)
     {
     }
@@ -446,7 +447,8 @@ static DWORD WINAPI GuiWorker(LPVOID parameter)
     std::string error;
     if (request->kind == GUI_WORKER_CHAT) {
         result->success = chatTurn(state->host, state->port, state->path, state->apiKey,
-                                   state->model, state->systemPrompt, state->workspace, state->history,
+                                   state->model, state->systemPrompt, state->workspace,
+                                   state->compilerBin, state->history,
                                    request->prompt, state->maxToolRounds,
                                    state->autoCompactContextLimit, state->lastUsage,
                                    state->sessionUsage, state->totalUsage, error);
@@ -840,7 +842,7 @@ static bool GuiLoadConfiguration(GuiState *state, std::string &error)
     }
     if (!loadConfig(configPath.c_str(), state->host, state->port, state->path, state->model,
                     state->apiKey, state->maxToolRounds, state->autoCompactContextLimit,
-                    state->workspace, error)) {
+                    state->workspace, state->compilerBin, error)) {
         return false;
     }
     const char *environmentModel = getenv("OPENAI_MODEL");

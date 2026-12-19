@@ -91,13 +91,14 @@ host=example.invalid
 port=9931
 path=/v1/chat/completions
 workspace=C:\work\project
+compiler_bin=C:\Dev-Cpp\bin
 max_tool_rounds=32
 auto_compact_context_limit=0
 model=your-model-name
 api_key=your-api-key
 ```
 
-Supported keys are `host`, `port`, `path`, `workspace`, `model`, `api_key`, `max_tool_rounds`, and `auto_compact_context_limit`. The tool-round limit defaults to `32` and must be between `1` and `1000`. The autocompaction limit defaults to `0` (disabled) and accepts values from `0` through `1048576` tokens. `workspace` is the directory used by file tools; it may be absolute or relative to the current directory. If it is empty or omitted, the current working directory is used. The executable directory is not implicitly used as the workspace.
+Supported keys are `host`, `port`, `path`, `workspace`, `compiler_bin`, `model`, `api_key`, `max_tool_rounds`, and `auto_compact_context_limit`. The tool-round limit defaults to `32` and must be between `1` and `1000`. The autocompaction limit defaults to `0` (disabled) and accepts values from `0` through `1048576` tokens. `workspace` is the directory used by file tools; it may be absolute or relative to the current directory. If it is empty or omitted, the current working directory is used. The executable directory is not implicitly used as the workspace. `compiler_bin` is the directory containing `gcc.exe` and `g++.exe`; it defaults to `C:\Dev-Cpp\bin`. If the requested compiler is not found there, the harness tries PATH. Set `compiler_bin` to empty to use PATH only. Relative compiler paths are resolved from the current directory. An explicitly configured compiler directory is trusted configuration; compiler binaries found through PATH in the workspace or current directory are still rejected.
 
 `host` must be an address reachable from the Windows 9x machine. `example.invalid` is a non-resolving placeholder; replace it with your endpoint's hostname or IP address. `127.0.0.1` only works when the endpoint runs on that same machine.
 
@@ -143,7 +144,7 @@ File tools use paths relative to the selected workspace directory, not the execu
 
 All mutating file tools and `run_command` accept `dry_run=true` to validate the operation without changing anything. Text writes normalize line breaks to CRLF and use a temporary file plus replacement to reduce the risk of corrupting the original. Text file tools currently accept files up to 4 MiB.
 
-`run_command` accepts `executable` (`gcc`, `gcc.exe`, `g++`, or `g++.exe`), an optional `args` array of strings, an optional workspace-relative `cwd`, `timeout_ms` (default `60000`, maximum `300000`), and `dry_run`. It invokes the compiler directly without a shell; pipes, redirection, and shell operators are rejected. Compiler binaries in the workspace or current directory are rejected. Output is capped at 64 KiB per stream, and nonzero exits and timeouts are returned to the model. Compiler commands can still modify files, so use dry runs and backups.
+`run_command` accepts `executable` (`gcc`, `gcc.exe`, `g++`, or `g++.exe`), an optional `args` array of strings, an optional workspace-relative `cwd`, `timeout_ms` (default `60000`, maximum `300000`), and `dry_run`. It invokes the compiler directly without a shell; pipes, redirection, and shell operators are rejected. `compiler_bin` selects the compiler directory, defaulting to `C:\Dev-Cpp\bin`, with PATH fallback. Compiler binaries found through PATH in the workspace or current directory are rejected; an explicit `compiler_bin` is trusted configuration. Output is capped at 64 KiB per stream, and nonzero exits and timeouts are returned to the model. Compiler commands can still modify files, so use dry runs and backups.
 
 Keep backups or version control around important files, especially when using `edit_file`, `move_file`, `delete_file`, or `delete_directory`.
 

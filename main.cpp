@@ -130,13 +130,14 @@ static void printUsage(FILE *out, const char *program)
     fprintf(out, "Usage: %s [-h host] [-p port] [-r path] [-m model] [-c config] [-a agents] [-w workspace] [prompt]\n", program);
     fprintf(out, "Interactive chat: type a message and press Enter; ESC quits.\n");
     fprintf(out, "Config: config.txt beside the executable unless -c is used; keys: api_key, model, host, port, path,\n");
-    fprintf(out, "workspace, max_tool_rounds, auto_compact_context_limit.\n");
+    fprintf(out, "workspace, compiler_bin, max_tool_rounds, auto_compact_context_limit.\n");
     fprintf(out, "System prompt: agents.md beside the executable unless -a is used.\n");
     fprintf(out, "Workspace: file tools use -w or the workspace config value; defaults to the current directory.\n");
     fprintf(out, "Precedence: command line > environment > config.txt > defaults.\n");
     fprintf(out, "Environment: OPENAI_API_KEY and OPENAI_MODEL override config.txt.\n");
     fprintf(out, "Defaults: host=example.invalid, port=9931, path=/v1/chat/completions, max_tool_rounds=32,\n");
     fprintf(out, "auto_compact_context_limit=0 (disabled), workspace=current directory.\n");
+    fprintf(out, "compiler_bin=C:\\Dev-Cpp\\bin (empty uses PATH only).\n");
 }
 #endif
 
@@ -208,7 +209,8 @@ static std::string lineError(int lineNumber, const std::string &message)
 
 bool loadConfig(const char *fileName, std::string &host, int &port, std::string &path,
                        std::string &model, std::string &apiKey, int &maxToolRounds,
-                       int &autoCompactContextLimit, std::string &workspace, std::string &error)
+                       int &autoCompactContextLimit, std::string &workspace,
+                       std::string &compilerBin, std::string &error)
 {
     FILE *file = fopen(fileName, "rb");
     if (file == NULL) {
@@ -264,6 +266,8 @@ bool loadConfig(const char *fileName, std::string &host, int &port, std::string 
             }
         } else if (key == "workspace") {
             workspace = value;
+        } else if (key == "compiler_bin") {
+            compilerBin = value;
         } else {
             error = lineError(lineNumber, "unknown key.");
             valid = false;
@@ -2047,8 +2051,15 @@ static bool pathIsWithinDirectory(const std::string &path, const std::string &di
     return true;
 }
 
+static bool compilerFileExists(const std::string &path)
+{
+    DWORD attributes = GetFileAttributesA(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
 static bool resolveCompilerExecutable(const std::string &executable, const std::string &workspaceRoot,
-                                      std::string &resolved, std::string &error)
+                                      const std::string &compilerBin, std::string &resolved,
+                                      std::string &error)
 {
     if (executable.empty() || executable.find('/') != std::string::npos ||
         executable.find('\\') != std::string::npos || executable.find(':') != std::string::npos) {
@@ -2065,12 +2076,35 @@ static bool resolveCompilerExecutable(const std::string &executable, const std::
         error = "Only gcc and g++ compilers are allowed.";
         return false;
     }
+    if (compilerBin.find('\0') != std::string::npos ||
+        compilerBin.find('\r') != std::string::npos ||
+        compilerBin.find('\n') != std::string::npos) {
+        error = "Invalid compiler_bin.";
+        return false;
+    }
+    if (!compilerBin.empty()) {
+        char configuredPath[1024];
+        DWORD configuredLength = GetFullPathNameA(compilerBin.c_str(), (DWORD)sizeof(configuredPath),
+                                                  configuredPath, NULL);
+        if (configuredLength > 0 && configuredLength < sizeof(configuredPath)) {
+            std::string directory(configuredPath, (size_t)configuredLength);
+            std::string candidate = joinToolPath(directory, fileName);
+            if (compilerFileExists(candidate)) {
+                resolved = candidate;
+                return true;
+            }
+        }
+    }
     char path[1024];
     DWORD length = SearchPathA(NULL, fileName.c_str(), "exe", (DWORD)sizeof(path), path, NULL);
     if (length == 0 || length >= sizeof(path)) {
         error = "Could not find ";
         error += fileName;
-        error += " on PATH.";
+        if (compilerBin.empty()) {
+            error += " on PATH.";
+        } else {
+            error += " in compiler_bin or on PATH.";
+        }
         return false;
     }
     resolved.assign(path, (size_t)length);
@@ -2324,7 +2358,7 @@ static std::string formatCommandResult(const std::string &commandLine, const std
 }
 
 static bool runCommandTool(const std::string &arguments, const std::string &workspaceRoot,
-                           std::string &result, std::string &error)
+                           const std::string &compilerBin, std::string &result, std::string &error)
 {
     std::string executable;
     if (!toolArgumentString(arguments, "executable", executable)) {
@@ -2360,7 +2394,7 @@ static bool runCommandTool(const std::string &arguments, const std::string &work
         return false;
     }
     std::string resolvedExecutable;
-    if (!resolveCompilerExecutable(executable, workspaceRoot, resolvedExecutable, error)) {
+    if (!resolveCompilerExecutable(executable, workspaceRoot, compilerBin, resolvedExecutable, error)) {
         return false;
     }
     std::string commandLine;
@@ -2451,13 +2485,13 @@ static bool runCommandTool(const std::string &arguments, const std::string &work
 }
 
 static bool executeHarnessTool(const ToolCall &call, const std::string &workspaceRoot,
-                               std::string &result, std::string &error)
+                               const std::string &compilerBin, std::string &result, std::string &error)
 {
     if (call.name == "get_os_version") {
         return getOsVersionTool(result, error);
     }
     if (call.name == "run_command") {
-        return runCommandTool(call.arguments, workspaceRoot, result, error);
+        return runCommandTool(call.arguments, workspaceRoot, compilerBin, result, error);
     }
     bool dryRun = false;
     bool mutation = call.name == "edit_file" || call.name == "create_file" ||
@@ -2898,7 +2932,8 @@ bool compactMessages(const std::string &host, int port, const std::string &path,
 bool chatTurn(const std::string &host, int port, const std::string &path,
                      const std::string &apiKey, const std::string &model,
                      const std::string &systemPrompt, const std::string &workspaceRoot,
-                     std::vector<ChatMessage> &history, const std::string &prompt, int maxToolRounds,
+                     const std::string &compilerBin, std::vector<ChatMessage> &history,
+                     const std::string &prompt, int maxToolRounds,
                      int autoCompactContextLimit, TokenUsage &lastUsage,
                      TokenUsage &sessionUsage, TokenUsage &totalUsage, std::string &error)
 {
@@ -2980,7 +3015,7 @@ bool chatTurn(const std::string &host, int port, const std::string &path,
             emitHarnessOutput(toolLabel, HARNESS_OUTPUT_TOOL);
             std::string result;
             std::string toolError;
-            if (!executeHarnessTool(calls[i], workspaceRoot, result, toolError)) {
+            if (!executeHarnessTool(calls[i], workspaceRoot, compilerBin, result, toolError)) {
                 result = toolError;
             }
             ChatMessage toolMessage;
@@ -3113,6 +3148,7 @@ int main(int argc, char **argv)
     std::string model;
     std::string apiKey;
     std::string workspace;
+    std::string compilerBin = "C:\\Dev-Cpp\\bin";
     int maxToolRounds = 32;
     int autoCompactContextLimit = 0;
     std::string configFile;
@@ -3128,7 +3164,7 @@ int main(int argc, char **argv)
         return 2;
     }
     if (!loadConfig(configPath.c_str(), host, port, path, model, apiKey, maxToolRounds,
-                    autoCompactContextLimit, workspace, configError)) {
+                    autoCompactContextLimit, workspace, compilerBin, configError)) {
         fprintf(stderr, "%s\n", configError.c_str());
         return 2;
     }
@@ -3291,7 +3327,7 @@ int main(int argc, char **argv)
     resetConsoleColor(stdout);
     if (!initialPrompt.empty()) {
         std::string error;
-        if (!chatTurn(host, port, path, apiKey, model, systemPrompt, workspaceRoot, history, initialPrompt, maxToolRounds, autoCompactContextLimit, lastUsage, sessionUsage, totalUsage, error)) {
+        if (!chatTurn(host, port, path, apiKey, model, systemPrompt, workspaceRoot, compilerBin, history, initialPrompt, maxToolRounds, autoCompactContextLimit, lastUsage, sessionUsage, totalUsage, error)) {
             printError(error);
         }
     }
@@ -3353,7 +3389,7 @@ int main(int argc, char **argv)
             continue;
         }
         std::string error;
-        if (!chatTurn(host, port, path, apiKey, model, systemPrompt, workspaceRoot, history, input, maxToolRounds, autoCompactContextLimit, lastUsage, sessionUsage, totalUsage, error)) {
+        if (!chatTurn(host, port, path, apiKey, model, systemPrompt, workspaceRoot, compilerBin, history, input, maxToolRounds, autoCompactContextLimit, lastUsage, sessionUsage, totalUsage, error)) {
             printError(error);
         }
     }

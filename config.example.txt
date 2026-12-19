@@ -3,6 +3,8 @@ port=9931
 path=/v1/chat/completions
 # Optional file-tool workspace; empty uses the current working directory.
 workspace=
+# Compiler directory; empty uses PATH only.
+compiler_bin=C:\Dev-Cpp\bin
 max_tool_rounds=32
 auto_compact_context_limit=0
 model=
