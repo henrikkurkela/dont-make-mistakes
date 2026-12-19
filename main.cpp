@@ -941,22 +941,13 @@ static bool fileInfoTool(const std::string &fullPath, std::string &result, std::
     bool directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     result = directory ? "Type: directory\n" : "Type: file\n";
     if (!directory) {
-        HANDLE file = CreateFileA(fullPath.c_str(), FILE_READ_ATTRIBUTES,
-                                  FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
-                                  FILE_ATTRIBUTE_NORMAL, NULL);
-        if (file != INVALID_HANDLE_VALUE) {
-            DWORD high = 0;
-            SetLastError(NO_ERROR);
-            DWORD low = GetFileSize(file, &high);
-            if (low == INVALID_FILE_SIZE && GetLastError() != NO_ERROR) {
-                CloseHandle(file);
-                error = "Could not inspect file size.";
-                return false;
-            }
-            CloseHandle(file);
+        WIN32_FIND_DATAA data;
+        HANDLE findHandle = FindFirstFileA(fullPath.c_str(), &data);
+        if (findHandle != INVALID_HANDLE_VALUE) {
             result += "Size: ";
-            result += formatFileSize(low, high);
+            result += formatFileSize(data.nFileSizeLow, data.nFileSizeHigh);
             result += " bytes\n";
+            FindClose(findHandle);
         } else {
             result += "Size: unknown\n";
         }
