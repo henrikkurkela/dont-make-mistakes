@@ -18,6 +18,97 @@ static UINT outputCodePage = CP_UTF8;
 static UINT originalConsoleCodePage = 0;
 static bool consoleCodePageChanged = false;
 
+enum ConsoleColor
+{
+    CONSOLE_COLOR_PROMPT,
+    CONSOLE_COLOR_TOOL,
+    CONSOLE_COLOR_ERROR,
+    CONSOLE_COLOR_HEADING
+};
+
+struct ConsoleColorState
+{
+    HANDLE handle;
+    WORD attributes;
+    bool enabled;
+};
+
+static ConsoleColorState stdoutColorState = { NULL, 0, false };
+static ConsoleColorState stderrColorState = { NULL, 0, false };
+
+static void initializeConsoleColorState(ConsoleColorState &state, DWORD handleType)
+{
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    state.handle = GetStdHandle(handleType);
+    state.enabled = false;
+    if (GetFileType(state.handle) == FILE_TYPE_CHAR &&
+        GetConsoleScreenBufferInfo(state.handle, &info)) {
+        state.attributes = info.wAttributes;
+        state.enabled = true;
+    }
+}
+
+static void initializeConsoleColors()
+{
+    initializeConsoleColorState(stdoutColorState, STD_OUTPUT_HANDLE);
+    initializeConsoleColorState(stderrColorState, STD_ERROR_HANDLE);
+}
+
+static ConsoleColorState *consoleColorStateFor(FILE *out)
+{
+    if (out == stdout) {
+        return &stdoutColorState;
+    }
+    if (out == stderr) {
+        return &stderrColorState;
+    }
+    return NULL;
+}
+
+static void setConsoleColor(FILE *out, ConsoleColor color)
+{
+    ConsoleColorState *state = consoleColorStateFor(out);
+    if (state == NULL || !state->enabled) {
+        return;
+    }
+    WORD attributes = state->attributes;
+    switch (color) {
+    case CONSOLE_COLOR_PROMPT:
+        attributes = (attributes & 0xF0) | FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY;
+        break;
+    case CONSOLE_COLOR_TOOL:
+        attributes = (attributes & 0xF0) | FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_INTENSITY;
+        break;
+    case CONSOLE_COLOR_ERROR:
+        attributes = (attributes & 0xF0) | FOREGROUND_RED | FOREGROUND_INTENSITY;
+        break;
+    case CONSOLE_COLOR_HEADING:
+        attributes = (attributes & 0xF0) | FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY;
+        break;
+    }
+    SetConsoleTextAttribute(state->handle, attributes);
+}
+
+static void resetConsoleColor(FILE *out)
+{
+    ConsoleColorState *state = consoleColorStateFor(out);
+    if (state != NULL && state->enabled) {
+        SetConsoleTextAttribute(state->handle, state->attributes);
+    }
+}
+
+static void restoreConsoleColors()
+{
+    if (stdoutColorState.enabled) {
+        SetConsoleTextAttribute(stdoutColorState.handle, stdoutColorState.attributes);
+        stdoutColorState.enabled = false;
+    }
+    if (stderrColorState.enabled) {
+        SetConsoleTextAttribute(stderrColorState.handle, stderrColorState.attributes);
+        stderrColorState.enabled = false;
+    }
+}
+
 static void printUsage(FILE *out, const char *program)
 {
     fprintf(out, "Usage: %s [-h host] [-p port] [-r path] [-m model] [prompt]\n", program);
@@ -262,6 +353,7 @@ static void replaceConsolePunctuation(std::vector<WCHAR> &wide, UINT codePage)
 
 static void initializeConsole()
 {
+    initializeConsoleColors();
     if (GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) != FILE_TYPE_CHAR) {
         outputCodePage = CP_UTF8;
         return;
@@ -282,6 +374,7 @@ static void initializeConsole()
 
 static void restoreConsole()
 {
+    restoreConsoleColors();
     if (consoleCodePageChanged) {
         SetConsoleOutputCP(originalConsoleCodePage);
         consoleCodePageChanged = false;
@@ -317,6 +410,20 @@ static void writeConsoleText(FILE *out, const std::string &text)
         return;
     }
     fwrite(&converted[0], 1, (size_t)convertedLength, out);
+}
+
+static void printColoredText(FILE *out, ConsoleColor color, const std::string &text)
+{
+    setConsoleColor(out, color);
+    writeConsoleText(out, text);
+    resetConsoleColor(out);
+}
+
+static void printError(const std::string &error)
+{
+    printColoredText(stderr, CONSOLE_COLOR_ERROR, error);
+    fputc('\n', stderr);
+    fflush(stderr);
 }
 
 static std::string jsonEscape(const std::string &value)
@@ -1206,7 +1313,7 @@ struct ToolCall
 
 static void printChatHelp()
 {
-    printf("Commands:\n");
+    printColoredText(stdout, CONSOLE_COLOR_HEADING, "Commands:\n");
     printf("  /help     Show this help.\n");
     printf("  /clear    Clear the conversation and screen.\n");
     printf("  /history  Show the conversation history.\n");
@@ -1214,7 +1321,8 @@ static void printChatHelp()
     printf("  /stats    Show token usage.\n");
     printf("  /quit     Quit the harness.\n");
     printf("Use the up and down arrow keys to recall input.\n");
-    printf("File tools: list_directory, search_files, file_info, read_file, edit_file,\n");
+    printColoredText(stdout, CONSOLE_COLOR_HEADING, "File tools: ");
+    printf("list_directory, search_files, file_info, read_file, edit_file,\n");
     printf("create_file, move_file, copy_file, create_directory, delete_file, delete_directory,\n");
     printf("get_os_version.\n");
     printf("Mutating file tools accept dry_run=true to validate without changing files.\n");
@@ -1229,7 +1337,15 @@ static void printConversationHistory(const std::vector<ChatMessage> &history)
     for (size_t i = 0; i < history.size(); ++i) {
         char number[32];
         sprintf(number, "%lu", (unsigned long)(i + 1));
+        ConsoleColor roleColor = CONSOLE_COLOR_HEADING;
+        if (history[i].role == "user") {
+            roleColor = CONSOLE_COLOR_PROMPT;
+        } else if (history[i].role == "tool") {
+            roleColor = CONSOLE_COLOR_TOOL;
+        }
+        setConsoleColor(stdout, roleColor);
         printf("[%s] %s: ", number, history[i].role.c_str());
+        resetConsoleColor(stdout);
         if (!history[i].rawJson.empty()) {
             writeConsoleText(stdout, history[i].rawJson);
         } else {
@@ -2147,7 +2263,7 @@ static bool chatTurn(const std::string &host, int port, const std::string &path,
                 }
                 if (compacted) {
                     json = buildRequestJson(model, systemPrompt, messages);
-                    printf("[autocompaction]\n");
+                    printColoredText(stdout, CONSOLE_COLOR_PROMPT, "[autocompaction]\n");
                     fflush(stdout);
                 }
             }
@@ -2199,7 +2315,10 @@ static bool chatTurn(const std::string &host, int port, const std::string &path,
         assistantMessage.rawJson = rawMessage;
         messages.push_back(assistantMessage);
         for (size_t i = 0; i < calls.size(); ++i) {
-            printf("[%s]\n", calls[i].name.c_str());
+            std::string toolLabel = "[";
+            toolLabel += calls[i].name;
+            toolLabel += "]\n";
+            printColoredText(stdout, CONSOLE_COLOR_TOOL, toolLabel);
             fflush(stdout);
             std::string result;
             std::string toolError;
@@ -2219,7 +2338,9 @@ static bool chatTurn(const std::string &host, int port, const std::string &path,
 
 static void redrawChatInput(const std::string &input, size_t &displayedLength)
 {
+    setConsoleColor(stdout, CONSOLE_COLOR_PROMPT);
     fputs("\r> ", stdout);
+    resetConsoleColor(stdout);
     if (!input.empty()) {
         fwrite(input.data(), 1, input.size(), stdout);
     }
@@ -2424,16 +2545,18 @@ int main(int argc, char **argv)
     std::vector<std::string> inputHistory;
     TokenUsage lastUsage;
     TokenUsage totalUsage;
+    setConsoleColor(stdout, CONSOLE_COLOR_HEADING);
     printf("Chat with %s. Press ESC to quit. Type /help for commands.\n", model.c_str());
+    resetConsoleColor(stdout);
     if (!initialPrompt.empty()) {
         std::string error;
         if (!chatTurn(host, port, path, apiKey, model, systemPrompt, history, initialPrompt, maxToolRounds, autoCompactContextLimit, lastUsage, totalUsage, error)) {
-            fprintf(stderr, "%s\n", error.c_str());
+            printError(error);
         }
     }
 
     for (;;) {
-        printf("> ");
+        printColoredText(stdout, CONSOLE_COLOR_PROMPT, "> ");
         fflush(stdout);
         std::string input;
         bool quit = false;
@@ -2464,7 +2587,7 @@ int main(int argc, char **argv)
             std::string error;
             bool compacted = false;
             if (!compactMessages(host, port, path, apiKey, model, history, compacted, lastUsage, totalUsage, error)) {
-                fprintf(stderr, "%s\n", error.c_str());
+                printError(error);
             } else if (compacted) {
                 printf("[compact]\n");
             } else {
@@ -2487,7 +2610,7 @@ int main(int argc, char **argv)
         }
         std::string error;
         if (!chatTurn(host, port, path, apiKey, model, systemPrompt, history, input, maxToolRounds, autoCompactContextLimit, lastUsage, totalUsage, error)) {
-            fprintf(stderr, "%s\n", error.c_str());
+            printError(error);
         }
     }
     WSACleanup();
