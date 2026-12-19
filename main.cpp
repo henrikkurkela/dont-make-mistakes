@@ -9,14 +9,25 @@
 #include <vector>
 #include <algorithm>
 #include <conio.h>
+#include "harness_core.h"
 
 #ifndef CP_UTF8
 #define CP_UTF8 65001
 #endif
 
 static UINT outputCodePage = CP_UTF8;
+#ifndef HARNESS_GUI
 static UINT originalConsoleCodePage = 0;
 static bool consoleCodePageChanged = false;
+#endif
+static HarnessOutputCallback harnessOutputCallback = NULL;
+static void *harnessOutputContext = NULL;
+
+void setHarnessOutputCallback(HarnessOutputCallback callback, void *context)
+{
+    harnessOutputCallback = callback;
+    harnessOutputContext = context;
+}
 
 enum ConsoleColor
 {
@@ -36,6 +47,7 @@ struct ConsoleColorState
 static ConsoleColorState stdoutColorState = { NULL, 0, false };
 static ConsoleColorState stderrColorState = { NULL, 0, false };
 
+#ifndef HARNESS_GUI
 static void initializeConsoleColorState(ConsoleColorState &state, DWORD handleType)
 {
     CONSOLE_SCREEN_BUFFER_INFO info;
@@ -53,6 +65,7 @@ static void initializeConsoleColors()
     initializeConsoleColorState(stdoutColorState, STD_OUTPUT_HANDLE);
     initializeConsoleColorState(stderrColorState, STD_ERROR_HANDLE);
 }
+#endif
 
 static ConsoleColorState *consoleColorStateFor(FILE *out)
 {
@@ -97,6 +110,7 @@ static void resetConsoleColor(FILE *out)
     }
 }
 
+#ifndef HARNESS_GUI
 static void restoreConsoleColors()
 {
     if (stdoutColorState.enabled) {
@@ -108,7 +122,9 @@ static void restoreConsoleColors()
         stderrColorState.enabled = false;
     }
 }
+#endif
 
+#ifndef HARNESS_GUI
 static void printUsage(FILE *out, const char *program)
 {
     fprintf(out, "Usage: %s [-h host] [-p port] [-r path] [-m model] [prompt]\n", program);
@@ -121,6 +137,7 @@ static void printUsage(FILE *out, const char *program)
     fprintf(out, "Defaults: host=example.invalid, port=9931, path=/v1/chat/completions, max_tool_rounds=32,\n");
     fprintf(out, "auto_compact_context_limit=0 (disabled).\n");
 }
+#endif
 
 static std::string lowerCopy(const std::string &value)
 {
@@ -188,7 +205,7 @@ static std::string lineError(int lineNumber, const std::string &message)
     return result;
 }
 
-static bool loadConfig(const char *fileName, std::string &host, int &port, std::string &path,
+bool loadConfig(const char *fileName, std::string &host, int &port, std::string &path,
                        std::string &model, std::string &apiKey, int &maxToolRounds,
                        int &autoCompactContextLimit, std::string &error)
 {
@@ -258,7 +275,7 @@ static bool loadConfig(const char *fileName, std::string &host, int &port, std::
     return valid;
 }
 
-static bool loadSystemPrompt(const char *fileName, std::string &systemPrompt, std::string &error)
+bool loadSystemPrompt(const char *fileName, std::string &systemPrompt, std::string &error)
 {
     FILE *file = fopen(fileName, "rb");
     if (file == NULL) {
@@ -278,7 +295,7 @@ static bool loadSystemPrompt(const char *fileName, std::string &systemPrompt, st
     return true;
 }
 
-static bool utf8ToWide(const std::string &text, std::vector<WCHAR> &wide)
+bool harnessUtf8ToWide(const std::string &text, std::vector<WCHAR> &wide)
 {
     wide.clear();
     size_t position = 0;
@@ -351,6 +368,7 @@ static void replaceConsolePunctuation(std::vector<WCHAR> &wide, UINT codePage)
     wide = result;
 }
 
+#ifndef HARNESS_GUI
 static void initializeConsole()
 {
     initializeConsoleColors();
@@ -380,6 +398,7 @@ static void restoreConsole()
         consoleCodePageChanged = false;
     }
 }
+#endif
 
 static void writeConsoleText(FILE *out, const std::string &text)
 {
@@ -393,7 +412,7 @@ static void writeConsoleText(FILE *out, const std::string &text)
         return;
     }
     std::vector<WCHAR> wide;
-    if (!utf8ToWide(text, wide) || wide.empty() || wide.size() > 0x7FFFFFFF) {
+    if (!harnessUtf8ToWide(text, wide) || wide.empty() || wide.size() > 0x7FFFFFFF) {
         fwrite(text.data(), 1, text.size(), out);
         return;
     }
@@ -424,6 +443,35 @@ static void printError(const std::string &error)
     printColoredText(stderr, CONSOLE_COLOR_ERROR, error);
     fputc('\n', stderr);
     fflush(stderr);
+}
+
+static void emitHarnessOutput(const std::string &text, int kind)
+{
+    if (harnessOutputCallback != NULL) {
+        harnessOutputCallback(text, kind, harnessOutputContext);
+        return;
+    }
+    if (kind == HARNESS_OUTPUT_STDERR) {
+        writeConsoleText(stderr, text);
+        fflush(stderr);
+        return;
+    }
+    if (kind == HARNESS_OUTPUT_ERROR) {
+        printError(text);
+        return;
+    }
+    if (kind == HARNESS_OUTPUT_PROMPT) {
+        printColoredText(stdout, CONSOLE_COLOR_PROMPT, text);
+        fflush(stdout);
+        return;
+    }
+    if (kind == HARNESS_OUTPUT_TOOL) {
+        printColoredText(stdout, CONSOLE_COLOR_TOOL, text);
+        fflush(stdout);
+        return;
+    }
+    writeConsoleText(stdout, text);
+    fflush(stdout);
 }
 
 static std::string jsonEscape(const std::string &value)
@@ -587,10 +635,12 @@ static bool parseResponse(const std::string &response, std::string &body, int &s
     return true;
 }
 
+#ifndef HARNESS_GUI
 static bool containsLineBreak(const std::string &value)
 {
     return value.find('\r') != std::string::npos || value.find('\n') != std::string::npos;
 }
+#endif
 
 static bool isProtectedToolName(const std::string &name)
 {
@@ -1284,26 +1334,6 @@ static bool getOsVersionTool(std::string &result, std::string &error)
     return true;
 }
 
-struct ChatMessage
-{
-    std::string role;
-    std::string content;
-    std::string rawJson;
-    std::string toolCallId;
-};
-
-struct TokenUsage
-{
-    size_t promptTokens;
-    size_t completionTokens;
-    size_t totalTokens;
-    bool present;
-
-    TokenUsage() : promptTokens(0), completionTokens(0), totalTokens(0), present(false)
-    {
-    }
-};
-
 struct ToolCall
 {
     std::string id;
@@ -1311,6 +1341,7 @@ struct ToolCall
     std::string arguments;
 };
 
+#ifndef HARNESS_GUI
 static void printChatHelp()
 {
     printColoredText(stdout, CONSOLE_COLOR_HEADING, "Commands:\n");
@@ -1380,6 +1411,7 @@ static void printTokenStats(const TokenUsage &lastUsage, const TokenUsage &sessi
         printf("Total: no token usage recorded.\n");
     }
 }
+#endif
 
 static int hexDigitValue(char c)
 {
@@ -2170,7 +2202,7 @@ static size_t compactionChunkLength(const std::string &text, size_t start, size_
     return length == 0 ? maxBytes : length;
 }
 
-static bool compactMessages(const std::string &host, int port, const std::string &path,
+bool compactMessages(const std::string &host, int port, const std::string &path,
                             const std::string &apiKey, const std::string &model,
                             std::vector<ChatMessage> &messages, bool &compacted,
                             TokenUsage &lastUsage, TokenUsage &sessionUsage, TokenUsage &totalUsage,
@@ -2247,7 +2279,7 @@ static bool compactMessages(const std::string &host, int port, const std::string
     return true;
 }
 
-static bool chatTurn(const std::string &host, int port, const std::string &path,
+bool chatTurn(const std::string &host, int port, const std::string &path,
                      const std::string &apiKey, const std::string &model,
                      const std::string &systemPrompt, std::vector<ChatMessage> &history,
                      const std::string &prompt, int maxToolRounds,
@@ -2276,8 +2308,7 @@ static bool chatTurn(const std::string &host, int port, const std::string &path,
                 }
                 if (compacted) {
                     json = buildRequestJson(model, systemPrompt, messages);
-                    printColoredText(stdout, CONSOLE_COLOR_PROMPT, "[autocompaction]\n");
-                    fflush(stdout);
+                    emitHarnessOutput("[autocompaction]\n", HARNESS_OUTPUT_PROMPT);
                 }
             }
         }
@@ -2288,8 +2319,7 @@ static bool chatTurn(const std::string &host, int port, const std::string &path,
         }
         if (status < 200 || status >= 300) {
             if (!body.empty()) {
-                writeConsoleText(stderr, body);
-                fputc('\n', stderr);
+                emitHarnessOutput(body + "\n", HARNESS_OUTPUT_STDERR);
             }
             char statusText[32];
             sprintf(statusText, "%d", status);
@@ -2314,12 +2344,12 @@ static bool chatTurn(const std::string &host, int port, const std::string &path,
             messages.push_back(assistantMessage);
             history = messages;
             if (!assistantContent.empty()) {
-                writeConsoleText(stdout, assistantContent);
-                if (assistantContent[assistantContent.size() - 1] != '\n') {
-                    fputc('\n', stdout);
+                std::string output = assistantContent;
+                if (output[output.size() - 1] != '\n') {
+                    output += "\n";
                 }
+                emitHarnessOutput(output, HARNESS_OUTPUT_NORMAL);
             }
-            fflush(stdout);
             return true;
         }
 
@@ -2331,8 +2361,7 @@ static bool chatTurn(const std::string &host, int port, const std::string &path,
             std::string toolLabel = "[";
             toolLabel += calls[i].name;
             toolLabel += "]\n";
-            printColoredText(stdout, CONSOLE_COLOR_TOOL, toolLabel);
-            fflush(stdout);
+            emitHarnessOutput(toolLabel, HARNESS_OUTPUT_TOOL);
             std::string result;
             std::string toolError;
             if (!executeHarnessTool(calls[i], result, toolError)) {
@@ -2349,6 +2378,7 @@ static bool chatTurn(const std::string &host, int port, const std::string &path,
     return false;
 }
 
+#ifndef HARNESS_GUI
 static void redrawChatInput(const std::string &input, size_t &displayedLength)
 {
     setConsoleColor(stdout, CONSOLE_COLOR_PROMPT);
@@ -2634,3 +2664,4 @@ int main(int argc, char **argv)
     restoreConsole();
     return 0;
 }
+#endif

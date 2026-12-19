@@ -1,18 +1,19 @@
 # Don't Make Mistakes
 
-A simple local network OpenAI endpoint compatible harness for Windows 9x based computers. Fully vibe coded with Mistral 5 NemoChonk Nano. Tested with Windows 98SE installed on 86box virtual machine.
+A simple local network OpenAI endpoint compatible harness for Windows 9x based computers, with CLI and native Win32 GUI frontends. Fully vibe coded with Mistral 5 NemoChonk Nano. The CLI has been tested with Windows 98SE installed on 86box virtual machine; the GUI targets the same Windows 9x API level.
 
 The name is a joke on prompt engineering: instead of asking a model to "don't make mistakes", this project gives it a small, careful set of tools and lets it get on with the job.
 
 ## Idea
 
-Don't Make Mistakes is a C++ command-line harness for an OpenAI-compatible local model endpoint. It provides interactive chat, conversation history, an optional system prompt, and native file tools so the model can inspect and modify files on the Windows 98 machine itself.
+Don't Make Mistakes is a C++ harness for an OpenAI-compatible local model endpoint, with CLI and native Win32 GUI frontends. It provides interactive chat, conversation history, an optional system prompt, and native file tools so the model can inspect and modify files on the Windows 98 machine itself.
 
-The harness is written in C++98 and uses Winsock 1.1, avoiding modern Windows APIs and runtime dependencies where possible. It has been tested on Windows 98 Second Edition.
+The harness is written in C++98 and uses Winsock 1.1, avoiding modern Windows APIs and runtime dependencies where possible. Both frontends target Windows 9x; the CLI has been tested on Windows 98 Second Edition.
 
 ## Features
 
-- Interactive chat with Enter to send and ESC to quit
+- Interactive CLI chat with Enter to send and ESC to quit
+- Native Win32 GUI with Enter-to-send chat, commands, and the same file-tool workflow
 - Optional first message from the command line
 - Conversation history across turns
 - Optional system prompt from `agents.md`
@@ -51,11 +52,13 @@ Automatic file tools require an endpoint that supports OpenAI-compatible functio
 1. Copy `config.example.txt` to `config.txt`.
 2. Fill in `model` and `api_key`, and adjust `host`, `port`, and `path` if needed.
 3. Optionally copy `agents.example.md` to `agents.md` and add a system prompt.
-4. Build from this directory using your MinGW toolchain:
+4. Build from this directory using your MinGW toolchain. The default target builds both frontends:
 
    ```bat
    mingw32-make.exe
    ```
+
+   Build only the CLI or GUI with `mingw32-make.exe cli` or `mingw32-make.exe gui`. The individual `harness.exe` and `harness_gui.exe` targets also work.
 
    If your MinGW directory differs from the Makefile default, override it:
    ```bat
@@ -69,7 +72,12 @@ Automatic file tools require an endpoint that supports OpenAI-compatible functio
    harness.exe
    ```
 
-Running from the project directory lets the harness find `config.txt` and `agents.md`, and keeps file tools confined to that workspace.
+   For the native Windows 9x GUI, run:
+   ```bat
+   harness_gui.exe
+   ```
+
+Running from the project directory lets either frontend find `config.txt` and `agents.md`, and keeps file tools confined to that workspace. The GUI uses the same configuration and environment overrides as the CLI; an optional command-line prompt is sent after the window opens.
 
 ## Configuration
 
@@ -136,12 +144,14 @@ Keep backups or version control around important files, especially when using `e
 - `/stats`: show the last chat response’s prompt, completion, and total tokens, current-session usage since the last `/clear`, and cumulative total usage.
 - `/quit`: quit the harness.
 
-Use the up and down arrow keys to recall submitted input. ESC also quits.
+Use the up and down arrow keys to recall submitted input. ESC also quits the CLI; the GUI supports the same commands through its input and buttons.
 
 ## Project files
 
-- `main.cpp`: harness source
-- `Makefile`: MinGW build rules
+- `main.cpp`: shared harness core and CLI frontend
+- `harness_core.h`: shared core API used by both frontends
+- `gui.cpp`: native Win32 GUI frontend
+- `Makefile`: MinGW build rules for CLI and GUI executables
 - `config.example.txt`: unfilled configuration template
 - `agents.example.md`: empty system-prompt template
 - `.gitignore`: ignores local configs and build artifacts
