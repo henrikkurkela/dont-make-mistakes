@@ -1955,6 +1955,8 @@ static bool searchFilesRecursive(const std::string &fullDirectory, const std::st
     return true;
 }
 
+static bool contentSearchPathBlocked(const std::string &path);
+
 static bool searchFilesTool(const std::string &fullPath, const std::string &relativePath,
                             const std::string &query, std::string &result, std::string &error)
 {
@@ -1969,6 +1971,10 @@ static bool searchFilesTool(const std::string &fullPath, const std::string &rela
     }
     if (query.empty()) {
         error = "Search query is required.";
+        return false;
+    }
+    if (contentSearchPathBlocked(relativePath)) {
+        error = "Protected or .git paths are not allowed.";
         return false;
     }
     std::vector<std::string> matches;

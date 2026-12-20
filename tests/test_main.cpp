@@ -384,6 +384,9 @@ int main()
     ok = searchFilesTool(workspace.root, ".", "a.txt", result, error);
     checkResult("Filename search regression", ok && result.find("a.txt") != std::string::npos,
                 error + result);
+    ToolCall filenameSearchCall = makeCall("search_files", "{\"path\":\".git\",\"query\":\"x\"}");
+    ok = executeHarnessTool(filenameSearchCall, workspace.root, compilerTools, result, error);
+    checkResult("Filename search rejects explicit git directory", !ok && !error.empty(), error);
     std::string definitions = toolDefinitionsJson(compilerTools);
     checkResult("Content search schema", definitions.find("\"search_content\"") != std::string::npos &&
                 findJsonValueEnd(definitions, 0) == definitions.size(), definitions);
