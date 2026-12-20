@@ -3719,8 +3719,169 @@ bool chatTurn(const std::string &host, int port, const std::string &path,
 }
 
 #ifndef HARNESS_GUI
-static void redrawChatInput(const std::string &input, size_t &displayedLength)
+struct ChatInputDisplay
 {
+    HANDLE handle;
+    COORD origin;
+    int inputColumn;
+    bool consoleApi;
+
+    ChatInputDisplay() : handle(NULL), inputColumn(0), consoleApi(false)
+    {
+        origin.X = 0;
+        origin.Y = 0;
+    }
+};
+
+static void initializeChatInputDisplay(ChatInputDisplay &display)
+{
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    display.handle = GetStdHandle(STD_OUTPUT_HANDLE);
+    display.consoleApi = false;
+    if (GetFileType(display.handle) == FILE_TYPE_CHAR &&
+        GetConsoleScreenBufferInfo(display.handle, &info)) {
+        display.origin = info.dwCursorPosition;
+        display.inputColumn = info.dwCursorPosition.X;
+        display.consoleApi = true;
+    }
+}
+
+static bool syncChatInputOrigin(ChatInputDisplay &display, size_t length,
+                                const CONSOLE_SCREEN_BUFFER_INFO &info)
+{
+    int width = info.dwSize.X;
+    if (width <= 0 || info.dwCursorPosition.X < 0 || info.dwCursorPosition.Y < 0) {
+        return false;
+    }
+    if (length == 0) {
+        display.origin = info.dwCursorPosition;
+        display.inputColumn = info.dwCursorPosition.X;
+        return true;
+    }
+    size_t current = (size_t)info.dwCursorPosition.Y * (size_t)width +
+                     (size_t)info.dwCursorPosition.X;
+    if (current < length) {
+        return false;
+    }
+    size_t approximate = current - length;
+    for (int delta = -2; delta <= 2; ++delta) {
+        size_t candidate;
+        if (delta < 0) {
+            size_t amount = (size_t)(-delta);
+            if (approximate < amount) {
+                continue;
+            }
+            candidate = approximate - amount;
+        } else {
+            candidate = approximate + (size_t)delta;
+        }
+        if (candidate / (size_t)width > 0x7FFF ||
+            candidate % (size_t)width != (size_t)display.inputColumn) {
+            continue;
+        }
+        display.origin.Y = (SHORT)(candidate / (size_t)width);
+        display.origin.X = (SHORT)(candidate % (size_t)width);
+        return true;
+    }
+    return false;
+}
+
+static bool chatInputCellPosition(const ChatInputDisplay &display, int width,
+                                  size_t offset, COORD &position)
+{
+    if (width <= 0 || display.origin.X < 0 || display.origin.X >= width || display.origin.Y < 0) {
+        return false;
+    }
+    size_t linear = (size_t)display.origin.Y * (size_t)width +
+                    (size_t)display.origin.X + offset;
+    if (linear / (size_t)width > 0x7FFF) {
+        return false;
+    }
+    position.Y = (SHORT)(linear / (size_t)width);
+    position.X = (SHORT)(linear % (size_t)width);
+    return true;
+}
+
+static bool clearChatInputCells(const ChatInputDisplay &display, int width,
+                                size_t start, size_t length)
+{
+    if (length == 0) {
+        return true;
+    }
+    if (start > (size_t)-1 - length) {
+        return false;
+    }
+    size_t end = start + length;
+    size_t offset = start;
+    while (offset < end) {
+        COORD position;
+        if (!chatInputCellPosition(display, width, offset, position)) {
+            return false;
+        }
+        size_t chunk = end - offset;
+        size_t columns = (size_t)(width - position.X);
+        if (chunk > columns) {
+            chunk = columns;
+        }
+        DWORD written = 0;
+        if (!FillConsoleOutputCharacterA(display.handle, ' ', (DWORD)chunk, position, &written) ||
+            written != (DWORD)chunk) {
+            return false;
+        }
+        offset += chunk;
+    }
+    return true;
+}
+
+static bool backspaceChatInput(std::string &input, size_t &displayedLength,
+                               ChatInputDisplay &display)
+{
+    if (!display.consoleApi || input.empty() || displayedLength == 0) {
+        return false;
+    }
+    fflush(stdout);
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    if (!GetConsoleScreenBufferInfo(display.handle, &info) ||
+        !syncChatInputOrigin(display, displayedLength, info)) {
+        display.consoleApi = false;
+        return false;
+    }
+    COORD cell;
+    if (!chatInputCellPosition(display, info.dwSize.X, displayedLength - 1, cell)) {
+        display.consoleApi = false;
+        return false;
+    }
+    DWORD written = 0;
+    if (!FillConsoleOutputCharacterA(display.handle, ' ', 1, cell, &written) || written != 1 ||
+        !SetConsoleCursorPosition(display.handle, cell)) {
+        return false;
+    }
+    input.erase(input.size() - 1);
+    --displayedLength;
+    return true;
+}
+
+static void redrawChatInput(const std::string &input, size_t &displayedLength,
+                            ChatInputDisplay &display)
+{
+    // Carriage return and backspace do not reliably cross wrapped console rows.
+    if (display.consoleApi) {
+        fflush(stdout);
+        CONSOLE_SCREEN_BUFFER_INFO info;
+        if (GetConsoleScreenBufferInfo(display.handle, &info) &&
+            syncChatInputOrigin(display, displayedLength, info) &&
+            clearChatInputCells(display, info.dwSize.X, 0, displayedLength) &&
+            SetConsoleCursorPosition(display.handle, display.origin)) {
+            if (!input.empty()) {
+                fwrite(input.data(), 1, input.size(), stdout);
+            }
+            displayedLength = input.size();
+            fflush(stdout);
+            return;
+        }
+        display.consoleApi = false;
+    }
+
     setConsoleColor(stdout, CONSOLE_COLOR_PROMPT);
     fputs("\r> ", stdout);
     resetConsoleColor(stdout);
@@ -3744,6 +3905,8 @@ static void readChatInput(std::string &input, bool &quit,
 {
     input.clear();
     quit = false;
+    ChatInputDisplay display;
+    initializeChatInputDisplay(display);
     size_t displayedLength = 0;
     size_t historyIndex = inputHistory.size();
     std::string savedInput;
@@ -3768,22 +3931,24 @@ static void readChatInput(std::string &input, bool &quit,
                 }
                 --historyIndex;
                 input = inputHistory[historyIndex];
-                redrawChatInput(input, displayedLength);
+                redrawChatInput(input, displayedLength, display);
             } else if (extended == 80 && historyIndex < inputHistory.size()) {
                 ++historyIndex;
                 input = historyIndex == inputHistory.size() ? savedInput : inputHistory[historyIndex];
-                redrawChatInput(input, displayedLength);
+                redrawChatInput(input, displayedLength, display);
             }
             continue;
         }
         if (c == 8) {
             if (!input.empty()) {
-                input.erase(input.size() - 1);
-                fputs("\b \b", stdout);
-                if (displayedLength > 0) {
-                    --displayedLength;
+                if (!backspaceChatInput(input, displayedLength, display)) {
+                    input.erase(input.size() - 1);
+                    fputs("\b \b", stdout);
+                    if (displayedLength > 0) {
+                        --displayedLength;
+                    }
+                    fflush(stdout);
                 }
-                fflush(stdout);
             }
             continue;
         }
