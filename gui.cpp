@@ -52,6 +52,7 @@ struct GuiState
     std::string systemPrompt;
     std::string workspace;
     CompilerToolList compilerTools;
+    bool autoMode;
     int maxToolRounds;
     int autoCompactContextLimit;
     std::vector<ChatMessage> history;
@@ -68,7 +69,7 @@ struct GuiState
                  clearButton(NULL), historyButton(NULL), compactButton(NULL),
                  statsButton(NULL), helpButton(NULL), workspaceLabel(NULL),
                  workspaceEdit(NULL), workspaceButton(NULL), statusLabel(NULL), inputProc(NULL),
-                 port(9931), maxToolRounds(32), autoCompactContextLimit(0),
+                 port(9931), autoMode(false), maxToolRounds(32), autoCompactContextLimit(0),
                  inputHistoryIndex(0), busy(false), closeAfterWork(false)
     {
     }
@@ -307,6 +308,18 @@ static void GuiShowError(HWND hwnd, const std::string &text)
     MessageBoxA(hwnd, ansi.c_str(), "Don't Make Mistakes", MB_OK | MB_ICONERROR);
 }
 
+static bool GuiApprovalCallback(const std::string &description, void *context)
+{
+    GuiState *state = (GuiState *)context;
+    if (state == NULL || state->hwnd == NULL) {
+        return false;
+    }
+    std::string ansi = GuiUtf8ToAnsi(GuiNormalizeLineBreaks(description));
+    int response = MessageBoxA(state->hwnd, ansi.c_str(), "Approval required",
+                               MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND);
+    return response == IDYES;
+}
+
 static std::string GuiGetWorkspace(GuiState *state)
 {
     int length = GetWindowTextLengthA(state->workspaceEdit);
@@ -448,7 +461,7 @@ static DWORD WINAPI GuiWorker(LPVOID parameter)
     if (request->kind == GUI_WORKER_CHAT) {
         result->success = chatTurn(state->host, state->port, state->path, state->apiKey,
                                    state->model, state->systemPrompt, state->workspace,
-                                   state->compilerTools, state->history,
+                                   state->compilerTools, state->autoMode, state->history,
                                    request->prompt, state->maxToolRounds,
                                    state->autoCompactContextLimit, state->lastUsage,
                                    state->sessionUsage, state->totalUsage, error);
@@ -560,6 +573,7 @@ static std::string GuiHelpText()
            "  /stats    Show response, session, and total usage.\n"
            "  /quit     Quit the harness.\n"
            "Use the up and down arrow keys to recall input.\n"
+           "Approval: auto_mode=false by default; destructive actions ask for confirmation.\n"
            "File tools: list_directory, search_files, file_info, read_file, edit_file,\n"
            "create_file, move_file, copy_file, create_directory, delete_file, delete_directory,\n"
            "get_os_version, run_command (allowlisted compilers from the configuration; no shell).\n"
@@ -842,7 +856,7 @@ static bool GuiLoadConfiguration(GuiState *state, std::string &error)
     }
     if (!loadConfig(configPath.c_str(), state->host, state->port, state->path, state->model,
                     state->apiKey, state->maxToolRounds, state->autoCompactContextLimit,
-                    state->workspace, state->compilerTools, error)) {
+                    state->workspace, state->compilerTools, state->autoMode, error)) {
         return false;
     }
     const char *environmentModel = getenv("OPENAI_MODEL");
@@ -941,6 +955,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previousInstance, LPSTR command
     SetFocus(state->inputEdit);
     GuiAppendText(state, "Chat with " + state->model + ". Press Enter to send. Type /help for commands.\n");
     GuiSetStatus(state, "Ready");
+    setHarnessApprovalCallback(GuiApprovalCallback, state);
     if (commandLine != NULL && commandLine[0] != '\0') {
         GuiSetInput(state, commandLine);
         GuiSubmit(state);
@@ -952,6 +967,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previousInstance, LPSTR command
         DispatchMessage(&message);
     }
     setHarnessOutputCallback(NULL, NULL);
+    setHarnessApprovalCallback(NULL, NULL);
     WSACleanup();
     delete state;
     return messageResult < 0 ? 1 : (int)message.wParam;

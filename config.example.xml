@@ -8,6 +8,9 @@
   <workspace value=""/>
   <limits max_tool_rounds="32" auto_compact_context_limit="0"/>
 
+  <!-- false asks before edits, moves, deletions, and compiler commands. -->
+  <approval auto_mode="false"/>
+
   <!-- One entry per compiler executable. An empty bin uses PATH only. -->
   <tools>
     <tool id="gcc" kind="compiler" bin="C:\Dev-Cpp\bin"

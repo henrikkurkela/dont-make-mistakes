@@ -93,6 +93,7 @@ Both frontends look for `config.xml` and `agents.md` beside the executable by de
             model="your-model-name" api_key="your-api-key"/>
   <workspace value="C:\work\project"/>
   <limits max_tool_rounds="32" auto_compact_context_limit="0"/>
+  <approval auto_mode="false"/>
   <tools>
     <tool id="gcc" kind="compiler" bin="C:\Dev-Cpp\bin"
           executable="gcc.exe" path_fallback="true"/>
@@ -105,6 +106,7 @@ Both frontends look for `config.xml` and `agents.md` beside the executable by de
 - `<endpoint>` supports `host`, `port`, `path`, `model`, and `api_key`. The host must be reachable from the Windows 9x machine. `example.invalid` is a non-resolving placeholder; `127.0.0.1` only works when the endpoint runs on that same machine.
 - `<workspace value="...">` is the directory used by file tools. It may be absolute or relative to the current directory. If it is empty or omitted, the current working directory is used; the executable directory is not implicitly used as the workspace.
 - `<limits>` supports `max_tool_rounds` (default `32`, range `1`-`1000`) and `auto_compact_context_limit` (default `0`, range `0`-`1048576` tokens).
+- `<approval auto_mode="...">` controls confirmation prompts. The default is `false`: the CLI or GUI asks before edits/overwrites, moves, deletions, and `run_command`. Set it to `true` for automatic execution without those prompts. Read-only tools, non-destructive creates/copies/directories, and all dry runs remain automatic. No audit trail is written.
 - `<tools>` contains repeated compiler entries. Each entry has a unique logical `id`, `kind="compiler"`, an `executable` file name, and optionally `bin`, `path_fallback`, and `enabled`. The `executable` may omit `.exe`. `bin` is its directory; an empty `bin` uses PATH only. `path_fallback` defaults to `true`, and `enabled` defaults to `true`.
 - If `<tools>` is omitted, the default registry contains `gcc` and `g++` in `C:\Dev-Cpp\bin` with PATH fallback. If `<tools>` is present, its entries replace that default registry; an empty `<tools/>` disables `run_command`.
 - Relative compiler directories are resolved from the current directory. An explicitly configured directory is trusted configuration; compiler binaries found through PATH in the workspace or current directory are still rejected.
@@ -151,9 +153,9 @@ File tools use paths relative to the selected workspace directory, not the execu
 - `get_os_version`: report the Windows version and text-file line-ending guidance.
 - `run_command`: run an allowlisted compiler directly, without a shell.
 
-All mutating file tools and `run_command` accept `dry_run=true` to validate the operation without changing anything. Text writes normalize line breaks to CRLF and use a temporary file plus replacement to reduce the risk of corrupting the original. Text file tools currently accept files up to 4 MiB.
+All mutating file tools and `run_command` accept `dry_run=true` to validate the operation without changing anything or requesting approval. Text writes normalize line breaks to CRLF and use a temporary file plus replacement to reduce the risk of corrupting the original. Text file tools currently accept files up to 4 MiB.
 
-`run_command` accepts `tool` (a configured compiler ID), an optional `args` array of strings, an optional workspace-relative `cwd`, `timeout_ms` (default `60000`, maximum `300000`), and `dry_run`. Only enabled `<tool kind="compiler">` entries are advertised to the model; linker entries are not supported. The legacy `executable` field is also accepted for the old `gcc`, `gcc.exe`, `g++`, and `g++.exe` aliases. The harness invokes the selected compiler directly without a shell; pipes, redirection, and shell operators are rejected. Compiler binaries found through PATH in the workspace or current directory are rejected; an explicitly configured `bin` directory is trusted configuration. Output is capped at 64 KiB per stream, and nonzero exits and timeouts are returned to the model. Compiler commands can still modify files, so use dry runs and backups.
+`run_command` accepts `tool` (a configured compiler ID), an optional `args` array of strings, an optional workspace-relative `cwd`, `timeout_ms` (default `60000`, maximum `300000`), and `dry_run`. When `auto_mode` is `false`, execution requires user approval; `true` suppresses that prompt. Only enabled `<tool kind="compiler">` entries are advertised to the model; linker entries are not supported. The legacy `executable` field is also accepted for the old `gcc`, `gcc.exe`, `g++`, and `g++.exe` aliases. The harness invokes the selected compiler directly without a shell; pipes, redirection, and shell operators are rejected. Compiler binaries found through PATH in the workspace or current directory are rejected; an explicitly configured `bin` directory is trusted configuration. Output is capped at 64 KiB per stream, and nonzero exits and timeouts are returned to the model. Compiler commands can still modify files, so use dry runs and backups.
 
 Keep backups or version control around important files, especially when using `edit_file`, `move_file`, `delete_file`, or `delete_directory`.
 

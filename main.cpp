@@ -22,11 +22,19 @@ static bool consoleCodePageChanged = false;
 #endif
 static HarnessOutputCallback harnessOutputCallback = NULL;
 static void *harnessOutputContext = NULL;
+static HarnessApprovalCallback harnessApprovalCallback = NULL;
+static void *harnessApprovalContext = NULL;
 
 void setHarnessOutputCallback(HarnessOutputCallback callback, void *context)
 {
     harnessOutputCallback = callback;
     harnessOutputContext = context;
+}
+
+void setHarnessApprovalCallback(HarnessApprovalCallback callback, void *context)
+{
+    harnessApprovalCallback = callback;
+    harnessApprovalContext = context;
 }
 
 enum ConsoleColor
@@ -130,13 +138,14 @@ static void printUsage(FILE *out, const char *program)
     fprintf(out, "Usage: %s [-h host] [-p port] [-r path] [-m model] [-c config] [-a agents] [-w workspace] [prompt]\n", program);
     fprintf(out, "Interactive chat: type a message and press Enter; ESC quits.\n");
     fprintf(out, "Config: config.xml beside the executable unless -c is used.\n");
-    fprintf(out, "XML sections: endpoint, workspace, limits, and tools (compiler entries only).\n");
+    fprintf(out, "XML sections: endpoint, workspace, limits, approval, and tools (compiler entries only).\n");
     fprintf(out, "System prompt: agents.md beside the executable unless -a is used.\n");
     fprintf(out, "Workspace: file tools use -w or the workspace config value; defaults to the current directory.\n");
     fprintf(out, "Precedence: command line > environment > configuration file > defaults.\n");
     fprintf(out, "Environment: OPENAI_API_KEY and OPENAI_MODEL override the configuration file.\n");
     fprintf(out, "Defaults: host=example.invalid, port=9931, path=/v1/chat/completions, max_tool_rounds=32,\n");
     fprintf(out, "auto_compact_context_limit=0 (disabled), workspace=current directory.\n");
+    fprintf(out, "Approval: auto_mode=false (prompts for destructive actions).\n");
     fprintf(out, "Compilers: gcc and g++ in C:\\Dev-Cpp\\bin, with PATH fallback.\n");
 }
 #endif
@@ -729,9 +738,10 @@ static bool parseXmlCompilerTool(const XmlNode &node, CompilerToolConfig &tool, 
 static bool parseXmlConfig(const std::string &text, std::string &host, int &port, std::string &path,
                            std::string &model, std::string &apiKey, int &maxToolRounds,
                            int &autoCompactContextLimit, std::string &workspace,
-                           CompilerToolList &compilerTools, std::string &error)
+                           CompilerToolList &compilerTools, bool &autoMode, std::string &error)
 {
     compilerTools = defaultCompilerTools();
+    autoMode = false;
     XmlNode root;
     XmlParser parser(text);
     if (!parser.parse(root)) {
@@ -752,6 +762,7 @@ static bool parseXmlConfig(const std::string &text, std::string &host, int &port
     bool endpointSeen = false;
     bool workspaceSeen = false;
     bool limitsSeen = false;
+    bool approvalSeen = false;
     bool toolsSeen = false;
     CompilerToolList parsedTools;
     for (size_t i = 0; i < root.children.size(); ++i) {
@@ -824,6 +835,22 @@ static bool parseXmlConfig(const std::string &text, std::string &host, int &port
             attribute = xmlFindAttribute(node, "auto_compact_context_limit");
             if (attribute != NULL && !parseAutoCompactLimit(attribute->value, autoCompactContextLimit)) {
                 error = "Invalid auto_compact_context_limit in <limits> (expected 0-1048576).";
+                return false;
+            }
+        } else if (node.name == "approval") {
+            if (approvalSeen) {
+                error = "Duplicate <approval> element.";
+                return false;
+            }
+            approvalSeen = true;
+            const char *allowed[] = { "auto_mode" };
+            if (!xmlValidateAttributes(node, allowed, sizeof(allowed) / sizeof(allowed[0]), error) ||
+                !xmlValidateLeaf(node, error)) {
+                return false;
+            }
+            const XmlAttribute *attribute = xmlFindAttribute(node, "auto_mode");
+            if (attribute != NULL && !xmlParseBoolean(attribute->value, autoMode)) {
+                error = "auto_mode must be true or false.";
                 return false;
             }
         } else if (node.name == "tools") {
@@ -903,8 +930,9 @@ static bool readConfigText(const char *fileName, std::string &text, std::string 
 bool loadConfig(const char *fileName, std::string &host, int &port, std::string &path,
                 std::string &model, std::string &apiKey, int &maxToolRounds,
                 int &autoCompactContextLimit, std::string &workspace,
-                CompilerToolList &compilerTools, std::string &error)
+                CompilerToolList &compilerTools, bool &autoMode, std::string &error)
 {
+    autoMode = false;
     DWORD attributes = GetFileAttributesA(fileName);
     if (attributes == INVALID_FILE_ATTRIBUTES) {
         compilerTools = defaultCompilerTools();
@@ -919,7 +947,7 @@ bool loadConfig(const char *fileName, std::string &host, int &port, std::string 
         return false;
     }
     if (!parseXmlConfig(contents, host, port, path, model, apiKey, maxToolRounds,
-                        autoCompactContextLimit, workspace, compilerTools, error)) {
+                        autoCompactContextLimit, workspace, compilerTools, autoMode, error)) {
         error = std::string(fileName) + ": " + error;
         return false;
     }
@@ -2070,6 +2098,19 @@ struct ToolCall
     std::string arguments;
 };
 
+static bool isMutatingToolName(const std::string &name)
+{
+    return name == "edit_file" || name == "create_file" || name == "delete_file" ||
+           name == "move_file" || name == "copy_file" || name == "create_directory" ||
+           name == "delete_directory";
+}
+
+static bool isApprovalRequiredToolName(const std::string &name)
+{
+    return name == "edit_file" || name == "move_file" || name == "delete_file" ||
+           name == "delete_directory" || name == "run_command";
+}
+
 #ifndef HARNESS_GUI
 static void printChatHelp()
 {
@@ -2086,6 +2127,30 @@ static void printChatHelp()
     printf("create_file, move_file, copy_file, create_directory, delete_file, delete_directory,\n");
     printf("get_os_version, run_command (allowlisted compilers from the configuration; no shell).\n");
     printf("File tools and run_command accept dry_run=true to validate without changing files.\n");
+    printf("Approval: auto_mode=false by default; destructive actions ask for confirmation.\n");
+}
+
+static bool cliApprovalCallback(const std::string &description, void *context)
+{
+    (void)context;
+    printColoredText(stdout, CONSOLE_COLOR_PROMPT,
+                     "Approval required: " + description + "\n");
+    printf("Approve? [y/n] ");
+    fflush(stdout);
+    for (;;) {
+        int c = _getch();
+        if (c == 'y' || c == 'Y') {
+            fputs("y\n", stdout);
+            fflush(stdout);
+            return true;
+        }
+        if (c == 'n' || c == 'N' || c == '\r' || c == '\n' ||
+            c == 27 || c == 3 || c == EOF) {
+            fputs("n\n", stdout);
+            fflush(stdout);
+            return false;
+        }
+    }
 }
 
 static void printConversationHistory(const std::vector<ChatMessage> &history)
@@ -3163,10 +3228,7 @@ static bool executeHarnessTool(const ToolCall &call, const std::string &workspac
         return runCommandTool(call.arguments, workspaceRoot, compilerTools, result, error);
     }
     bool dryRun = false;
-    bool mutation = call.name == "edit_file" || call.name == "create_file" ||
-                    call.name == "delete_file" || call.name == "move_file" ||
-                    call.name == "copy_file" || call.name == "create_directory" ||
-                    call.name == "delete_directory";
+    bool mutation = isMutatingToolName(call.name);
     if (mutation && !toolDryRunArgument(call.arguments, dryRun, error)) {
         return false;
     }
@@ -3306,6 +3368,65 @@ static bool executeHarnessTool(const ToolCall &call, const std::string &workspac
     return false;
 }
 
+static int toolApprovalRequirement(const ToolCall &call, std::string &error)
+{
+    bool dryRun = false;
+    if (call.name == "run_command" || isMutatingToolName(call.name)) {
+        if (!toolDryRunArgument(call.arguments, dryRun, error)) {
+            return -1;
+        }
+        if (dryRun) {
+            return 0;
+        }
+    }
+    return isApprovalRequiredToolName(call.name) ? 1 : 0;
+}
+
+static std::string toolApprovalDescription(const ToolCall &call)
+{
+    std::string description = "Allow ";
+    description += call.name;
+    if (call.name == "move_file") {
+        std::string sourcePath;
+        std::string destinationPath;
+        if (toolArgumentString(call.arguments, "source_path", sourcePath) &&
+            toolArgumentString(call.arguments, "destination_path", destinationPath)) {
+            description += " " + sourcePath + " to " + destinationPath;
+        }
+    } else {
+        std::string path;
+        if (toolArgumentString(call.arguments, "path", path) && !path.empty()) {
+            description += " " + path;
+        } else if (call.name == "run_command") {
+            description += " " + call.arguments;
+        }
+    }
+    description += "?";
+    for (size_t i = 0; i < description.size(); ++i) {
+        unsigned char c = (unsigned char)description[i];
+        if (c < 32 || c == 127) {
+            description[i] = ' ';
+        }
+    }
+    if (description.size() > 500) {
+        description = description.substr(0, 497) + "...";
+    }
+    return description;
+}
+
+static bool requestToolApproval(const ToolCall &call, std::string &error)
+{
+    if (harnessApprovalCallback == NULL) {
+        error = "Approval required but no approval handler is available; tool was not executed.";
+        return false;
+    }
+    if (!harnessApprovalCallback(toolApprovalDescription(call), harnessApprovalContext)) {
+        error = "Approval denied; tool was not executed.";
+        return false;
+    }
+    return true;
+}
+
 static std::string toolDefinitionsJson(const CompilerToolList &compilerTools)
 {
     std::string tools = "[";
@@ -3336,7 +3457,7 @@ static std::string toolDefinitionsJson(const CompilerToolList &compilerTools)
     }
     compilerIds += "]";
     if (!firstCompiler) {
-        tools += ",{\"type\":\"function\",\"function\":{\"name\":\"run_command\",\"description\":\"Run an allowlisted compiler from the configuration directly without a shell. tool is the configured compiler ID; args is an array of literal strings; pipes, redirection, and shell operators are not supported. Optional cwd is workspace-relative. timeout_ms defaults to 60000 and is capped at 300000. Set dry_run to validate without executing.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"tool\":{\"type\":\"string\",\"enum\":";
+        tools += ",{\"type\":\"function\",\"function\":{\"name\":\"run_command\",\"description\":\"Run an allowlisted compiler from the configuration directly without a shell. When auto_mode is false, user approval is required before execution. tool is the configured compiler ID; args is an array of literal strings; pipes, redirection, and shell operators are not supported. Optional cwd is workspace-relative. timeout_ms defaults to 60000 and is capped at 300000. Set dry_run to validate without executing.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"tool\":{\"type\":\"string\",\"enum\":";
         tools += compilerIds;
         tools += "},\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":300000},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"tool\"]}}}";
     }
@@ -3621,7 +3742,8 @@ bool compactMessages(const std::string &host, int port, const std::string &path,
 bool chatTurn(const std::string &host, int port, const std::string &path,
                      const std::string &apiKey, const std::string &model,
                      const std::string &systemPrompt, const std::string &workspaceRoot,
-                     const CompilerToolList &compilerTools, std::vector<ChatMessage> &history,
+                     const CompilerToolList &compilerTools, bool autoMode,
+                     std::vector<ChatMessage> &history,
                      const std::string &prompt, int maxToolRounds,
                      int autoCompactContextLimit, TokenUsage &lastUsage,
                      TokenUsage &sessionUsage, TokenUsage &totalUsage, std::string &error)
@@ -3697,6 +3819,7 @@ bool chatTurn(const std::string &host, int port, const std::string &path,
         assistantMessage.role = "assistant";
         assistantMessage.rawJson = rawMessage;
         messages.push_back(assistantMessage);
+        bool approvalDenied = false;
         for (size_t i = 0; i < calls.size(); ++i) {
             std::string toolLabel = "[";
             toolLabel += calls[i].name;
@@ -3704,8 +3827,23 @@ bool chatTurn(const std::string &host, int port, const std::string &path,
             emitHarnessOutput(toolLabel, HARNESS_OUTPUT_TOOL);
             std::string result;
             std::string toolError;
-            if (!executeHarnessTool(calls[i], workspaceRoot, compilerTools, result, toolError)) {
-                result = toolError;
+            if (approvalDenied) {
+                result = "Not executed because a previous approval was denied.";
+                emitHarnessOutput(result + "\n", HARNESS_OUTPUT_TOOL);
+            } else {
+                int approvalRequirement = 0;
+                if (!autoMode) {
+                    approvalRequirement = toolApprovalRequirement(calls[i], toolError);
+                }
+                if (approvalRequirement < 0) {
+                    result = toolError;
+                } else if (approvalRequirement > 0 && !requestToolApproval(calls[i], toolError)) {
+                    result = toolError;
+                    approvalDenied = true;
+                    emitHarnessOutput(result + "\n", HARNESS_OUTPUT_TOOL);
+                } else if (!executeHarnessTool(calls[i], workspaceRoot, compilerTools, result, toolError)) {
+                    result = toolError;
+                }
             }
             ChatMessage toolMessage;
             toolMessage.role = "tool";
@@ -4003,6 +4141,7 @@ int main(int argc, char **argv)
     std::string apiKey;
     std::string workspace;
     CompilerToolList compilerTools;
+    bool autoMode = false;
     int maxToolRounds = 32;
     int autoCompactContextLimit = 0;
     std::string configFile;
@@ -4018,7 +4157,7 @@ int main(int argc, char **argv)
         return 2;
     }
     if (!loadConfig(configPath.c_str(), host, port, path, model, apiKey, maxToolRounds,
-                    autoCompactContextLimit, workspace, compilerTools, configError)) {
+                    autoCompactContextLimit, workspace, compilerTools, autoMode, configError)) {
         fprintf(stderr, "%s\n", configError.c_str());
         return 2;
     }
@@ -4163,6 +4302,7 @@ int main(int argc, char **argv)
     }
 
     initializeConsole();
+    setHarnessApprovalCallback(cliApprovalCallback, NULL);
     WSADATA wsaData;
     int wsaResult = WSAStartup(MAKEWORD(1, 1), &wsaData);
     if (wsaResult != 0) {
@@ -4181,7 +4321,7 @@ int main(int argc, char **argv)
     resetConsoleColor(stdout);
     if (!initialPrompt.empty()) {
         std::string error;
-        if (!chatTurn(host, port, path, apiKey, model, systemPrompt, workspaceRoot, compilerTools, history, initialPrompt, maxToolRounds, autoCompactContextLimit, lastUsage, sessionUsage, totalUsage, error)) {
+        if (!chatTurn(host, port, path, apiKey, model, systemPrompt, workspaceRoot, compilerTools, autoMode, history, initialPrompt, maxToolRounds, autoCompactContextLimit, lastUsage, sessionUsage, totalUsage, error)) {
             printError(error);
         }
     }
@@ -4243,10 +4383,11 @@ int main(int argc, char **argv)
             continue;
         }
         std::string error;
-        if (!chatTurn(host, port, path, apiKey, model, systemPrompt, workspaceRoot, compilerTools, history, input, maxToolRounds, autoCompactContextLimit, lastUsage, sessionUsage, totalUsage, error)) {
+        if (!chatTurn(host, port, path, apiKey, model, systemPrompt, workspaceRoot, compilerTools, autoMode, history, input, maxToolRounds, autoCompactContextLimit, lastUsage, sessionUsage, totalUsage, error)) {
             printError(error);
         }
     }
+    setHarnessApprovalCallback(NULL, NULL);
     WSACleanup();
     restoreConsole();
     return 0;
