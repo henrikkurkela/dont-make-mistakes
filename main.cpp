@@ -129,15 +129,15 @@ static void printUsage(FILE *out, const char *program)
 {
     fprintf(out, "Usage: %s [-h host] [-p port] [-r path] [-m model] [-c config] [-a agents] [-w workspace] [prompt]\n", program);
     fprintf(out, "Interactive chat: type a message and press Enter; ESC quits.\n");
-    fprintf(out, "Config: config.txt beside the executable unless -c is used; keys: api_key, model, host, port, path,\n");
-    fprintf(out, "workspace, compiler_bin, max_tool_rounds, auto_compact_context_limit.\n");
+    fprintf(out, "Config: config.xml beside the executable unless -c is used.\n");
+    fprintf(out, "XML sections: endpoint, workspace, limits, and tools (compiler entries only).\n");
     fprintf(out, "System prompt: agents.md beside the executable unless -a is used.\n");
     fprintf(out, "Workspace: file tools use -w or the workspace config value; defaults to the current directory.\n");
-    fprintf(out, "Precedence: command line > environment > config.txt > defaults.\n");
-    fprintf(out, "Environment: OPENAI_API_KEY and OPENAI_MODEL override config.txt.\n");
+    fprintf(out, "Precedence: command line > environment > configuration file > defaults.\n");
+    fprintf(out, "Environment: OPENAI_API_KEY and OPENAI_MODEL override the configuration file.\n");
     fprintf(out, "Defaults: host=example.invalid, port=9931, path=/v1/chat/completions, max_tool_rounds=32,\n");
     fprintf(out, "auto_compact_context_limit=0 (disabled), workspace=current directory.\n");
-    fprintf(out, "compiler_bin=C:\\Dev-Cpp\\bin (empty uses PATH only).\n");
+    fprintf(out, "Compilers: gcc and g++ in C:\\Dev-Cpp\\bin, with PATH fallback.\n");
 }
 #endif
 
@@ -196,90 +196,734 @@ static bool parseAutoCompactLimit(const std::string &value, int &limit)
     return true;
 }
 
-static std::string lineError(int lineNumber, const std::string &message)
+static CompilerToolConfig makeDefaultCompilerTool(const std::string &id,
+                                                   const std::string &executable)
 {
-    char number[32];
-    sprintf(number, "%d", lineNumber);
-    std::string result = "config.txt line ";
-    result += number;
-    result += ": ";
-    result += message;
-    return result;
+    CompilerToolConfig tool;
+    tool.id = id;
+    tool.binDirectory = "C:\\Dev-Cpp\\bin";
+    tool.executable = executable;
+    return tool;
+}
+
+static CompilerToolList defaultCompilerTools()
+{
+    CompilerToolList tools;
+    tools.push_back(makeDefaultCompilerTool("gcc", "gcc.exe"));
+    tools.push_back(makeDefaultCompilerTool("g++", "g++.exe"));
+    return tools;
+}
+
+static void appendUtf8(std::string &value, unsigned long codePoint);
+
+struct XmlAttribute
+{
+    std::string name;
+    std::string value;
+};
+
+struct XmlNode
+{
+    std::string name;
+    std::vector<XmlAttribute> attributes;
+    std::vector<XmlNode> children;
+    std::string text;
+};
+
+static bool xmlIsSpace(char c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static bool xmlNameStart(char c)
+{
+    unsigned char value = (unsigned char)c;
+    return isalpha(value) != 0 || c == '_';
+}
+
+static bool xmlNameCharacter(char c)
+{
+    unsigned char value = (unsigned char)c;
+    return isalnum(value) != 0 || c == '_' || c == '-' || c == '.';
+}
+
+static bool xmlDecodeEntities(const std::string &input, std::string &output, std::string &error)
+{
+    output.clear();
+    for (size_t i = 0; i < input.size();) {
+        unsigned char c = (unsigned char)input[i];
+        if (c == '&') {
+            size_t semicolon = input.find(';', i + 1);
+            if (semicolon == std::string::npos || semicolon - i > 32) {
+                error = "Invalid XML entity.";
+                return false;
+            }
+            std::string entity = input.substr(i + 1, semicolon - i - 1);
+            if (entity == "amp") {
+                output += '&';
+            } else if (entity == "lt") {
+                output += '<';
+            } else if (entity == "gt") {
+                output += '>';
+            } else if (entity == "quot") {
+                output += '"';
+            } else if (entity == "apos") {
+                output += '\'';
+            } else if (!entity.empty() && entity[0] == '#') {
+                size_t position = 1;
+                int base = 10;
+                if (position < entity.size() && (entity[position] == 'x' || entity[position] == 'X')) {
+                    base = 16;
+                    ++position;
+                }
+                if (position == entity.size()) {
+                    error = "Invalid numeric XML entity.";
+                    return false;
+                }
+                unsigned long codePoint = 0;
+                for (; position < entity.size(); ++position) {
+                    char digitCharacter = entity[position];
+                    int digit = -1;
+                    if (digitCharacter >= '0' && digitCharacter <= '9') {
+                        digit = digitCharacter - '0';
+                    } else if (base == 16 && digitCharacter >= 'a' && digitCharacter <= 'f') {
+                        digit = digitCharacter - 'a' + 10;
+                    } else if (base == 16 && digitCharacter >= 'A' && digitCharacter <= 'F') {
+                        digit = digitCharacter - 'A' + 10;
+                    }
+                    if (digit < 0 || digit >= base ||
+                        codePoint > (0x10FFFFUL - (unsigned long)digit) / (unsigned long)base) {
+                        error = "Invalid numeric XML entity.";
+                        return false;
+                    }
+                    codePoint = codePoint * (unsigned long)base + (unsigned long)digit;
+                }
+                if (codePoint == 0 || codePoint > 0x10FFFFUL ||
+                    (codePoint >= 0xD800UL && codePoint <= 0xDFFFUL) ||
+                    (codePoint < 0x20UL && codePoint != 9 && codePoint != 10 && codePoint != 13)) {
+                    error = "Invalid XML character reference.";
+                    return false;
+                }
+                appendUtf8(output, codePoint);
+            } else {
+                error = "Unknown XML entity.";
+                return false;
+            }
+            i = semicolon + 1;
+            continue;
+        }
+        if (c == '<' || c == 0 || (c < 0x20 && c != '\t' && c != '\r' && c != '\n')) {
+            error = "Invalid character in XML value.";
+            return false;
+        }
+        output += (char)c;
+        ++i;
+    }
+    return true;
+}
+
+struct XmlParser
+{
+    const std::string &text;
+    size_t position;
+    std::string error;
+
+    XmlParser(const std::string &input) : text(input), position(0)
+    {
+    }
+
+    bool fail(const std::string &message)
+    {
+        if (error.empty()) {
+            error = message;
+        }
+        return false;
+    }
+
+    bool consume(const char *token)
+    {
+        size_t length = strlen(token);
+        if (position + length > text.size() || text.compare(position, length, token) != 0) {
+            return false;
+        }
+        position += length;
+        return true;
+    }
+
+    void skipSpace()
+    {
+        while (position < text.size() && xmlIsSpace(text[position])) {
+            ++position;
+        }
+    }
+
+    bool skipComment()
+    {
+        if (!consume("<!--")) {
+            return fail("Expected an XML comment.");
+        }
+        size_t end = text.find("-->", position);
+        if (end == std::string::npos) {
+            return fail("Unterminated XML comment.");
+        }
+        size_t doubleHyphen = text.find("--", position);
+        if (doubleHyphen != std::string::npos && doubleHyphen < end) {
+            return fail("Invalid '--' in XML comment.");
+        }
+        position = end + 3;
+        return true;
+    }
+
+    bool skipMisc()
+    {
+        for (;;) {
+            skipSpace();
+            if (position + 4 <= text.size() && text.compare(position, 4, "<!--") == 0) {
+                if (!skipComment()) {
+                    return false;
+                }
+                continue;
+            }
+            return true;
+        }
+    }
+
+    bool parseName(std::string &name)
+    {
+        if (position >= text.size() || !xmlNameStart(text[position])) {
+            return fail("Expected an XML name.");
+        }
+        size_t start = position++;
+        while (position < text.size() && xmlNameCharacter(text[position])) {
+            ++position;
+        }
+        name = text.substr(start, position - start);
+        return true;
+    }
+
+    bool parseAttributeValue(std::string &value)
+    {
+        if (position >= text.size() || (text[position] != '"' && text[position] != '\'')) {
+            return fail("XML attribute values must be quoted.");
+        }
+        char quote = text[position++];
+        size_t start = position;
+        while (position < text.size() && text[position] != quote) {
+            unsigned char c = (unsigned char)text[position];
+            if (c == '<' || c == 0 || (c < 0x20 && c != '\t' && c != '\r' && c != '\n')) {
+                return fail("Invalid character in XML attribute.");
+            }
+            ++position;
+        }
+        if (position >= text.size()) {
+            return fail("Unterminated XML attribute value.");
+        }
+        std::string raw = text.substr(start, position - start);
+        ++position;
+        std::string decodeError;
+        if (!xmlDecodeEntities(raw, value, decodeError)) {
+            return fail(decodeError);
+        }
+        return true;
+    }
+
+    bool parseNode(XmlNode &node, int depth)
+    {
+        if (depth > 32) {
+            return fail("XML nesting is too deep.");
+        }
+        node.attributes.clear();
+        node.children.clear();
+        node.text.clear();
+        if (!consume("<") || !parseName(node.name)) {
+            return false;
+        }
+        for (;;) {
+            skipSpace();
+            if (consume("/>")) {
+                return true;
+            }
+            if (consume(">")) {
+                break;
+            }
+            if (position >= text.size()) {
+                return fail("Unterminated XML start tag.");
+            }
+            XmlAttribute attribute;
+            if (!parseName(attribute.name)) {
+                return false;
+            }
+            for (size_t i = 0; i < node.attributes.size(); ++i) {
+                if (node.attributes[i].name == attribute.name) {
+                    return fail("Duplicate XML attribute.");
+                }
+            }
+            skipSpace();
+            if (!consume("=")) {
+                return fail("Expected '=' after XML attribute name.");
+            }
+            skipSpace();
+            if (!parseAttributeValue(attribute.value)) {
+                return false;
+            }
+            node.attributes.push_back(attribute);
+        }
+        for (;;) {
+            if (position >= text.size()) {
+                return fail("Unterminated XML element.");
+            }
+            if (consume("</")) {
+                std::string closingName;
+                if (!parseName(closingName)) {
+                    return false;
+                }
+                skipSpace();
+                if (!consume(">")) {
+                    return fail("Malformed XML closing tag.");
+                }
+                if (closingName != node.name) {
+                    return fail("Mismatched XML closing tag.");
+                }
+                return true;
+            }
+            if (position + 4 <= text.size() && text.compare(position, 4, "<!--") == 0) {
+                if (!skipComment()) {
+                    return false;
+                }
+                continue;
+            }
+            if (text[position] == '<') {
+                if (position + 1 < text.size() && (text[position + 1] == '?' || text[position + 1] == '!')) {
+                    return fail("Unsupported XML declaration or markup.");
+                }
+                XmlNode child;
+                if (!parseNode(child, depth + 1)) {
+                    return false;
+                }
+                node.children.push_back(child);
+                continue;
+            }
+            size_t start = position;
+            while (position < text.size() && text[position] != '<') {
+                ++position;
+            }
+            std::string raw = text.substr(start, position - start);
+            if (raw.find("]]>") != std::string::npos) {
+                return fail("Invalid CDATA terminator in XML text.");
+            }
+            std::string decoded;
+            std::string decodeError;
+            if (!xmlDecodeEntities(raw, decoded, decodeError)) {
+                return fail(decodeError);
+            }
+            node.text += decoded;
+        }
+    }
+
+    bool parse(XmlNode &root)
+    {
+        if (text.size() >= 3 && (unsigned char)text[0] == 0xEF &&
+            (unsigned char)text[1] == 0xBB && (unsigned char)text[2] == 0xBF) {
+            position = 3;
+        }
+        if (!skipMisc()) {
+            return false;
+        }
+        if (consume("<?xml")) {
+            size_t end = text.find("?>", position);
+            if (end == std::string::npos) {
+                return fail("Unterminated XML declaration.");
+            }
+            position = end + 2;
+            if (!skipMisc()) {
+                return false;
+            }
+        }
+        if (position >= text.size() || text[position] != '<') {
+            return fail("Expected a root XML element.");
+        }
+        if (!parseNode(root, 0) || !skipMisc()) {
+            return false;
+        }
+        if (position != text.size()) {
+            return fail("Unexpected content after the root XML element.");
+        }
+        return true;
+    }
+};
+
+static const XmlAttribute *xmlFindAttribute(const XmlNode &node, const char *name)
+{
+    for (size_t i = 0; i < node.attributes.size(); ++i) {
+        if (node.attributes[i].name == name) {
+            return &node.attributes[i];
+        }
+    }
+    return NULL;
+}
+
+static bool xmlValidateAttributes(const XmlNode &node, const char *const *allowed,
+                                  size_t allowedCount, std::string &error)
+{
+    for (size_t i = 0; i < node.attributes.size(); ++i) {
+        bool found = false;
+        for (size_t j = 0; j < allowedCount; ++j) {
+            if (node.attributes[i].name == allowed[j]) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            error = "Unknown attribute '" + node.attributes[i].name + "' on <" + node.name + ">.";
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool xmlOnlyWhitespace(const std::string &text)
+{
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (!xmlIsSpace(text[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool xmlValidateLeaf(const XmlNode &node, std::string &error)
+{
+    if (!node.children.empty() || !xmlOnlyWhitespace(node.text)) {
+        error = "Element <" + node.name + "> must contain only attributes.";
+        return false;
+    }
+    return true;
+}
+
+static bool xmlParseBoolean(const std::string &value, bool &result)
+{
+    if (value == "true") {
+        result = true;
+        return true;
+    }
+    if (value == "false") {
+        result = false;
+        return true;
+    }
+    return false;
+}
+
+static bool validCompilerId(const std::string &id)
+{
+    if (id.empty() || (!isalnum((unsigned char)id[0]) && id[0] != '_')) {
+        return false;
+    }
+    bool hasAlphaNumeric = false;
+    for (size_t i = 0; i < id.size(); ++i) {
+        unsigned char c = (unsigned char)id[i];
+        if (isalnum(c)) {
+            hasAlphaNumeric = true;
+        } else if (c != '_' && c != '+' && c != '-' && c != '.') {
+            return false;
+        }
+    }
+    return hasAlphaNumeric;
+}
+
+static bool validCompilerDirectory(const std::string &directory)
+{
+    for (size_t i = 0; i < directory.size(); ++i) {
+        unsigned char c = (unsigned char)directory[i];
+        if (c < 32 || c == 127) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool normalizeCompilerFileName(const std::string &input, std::string &fileName,
+                                      std::string &error)
+{
+    if (input.empty() || input[0] == '.' ||
+        (!isalnum((unsigned char)input[0]) && input[0] != '_')) {
+        error = "Compiler executable must be a file name, not a path.";
+        return false;
+    }
+    bool hasAlphaNumeric = false;
+    for (size_t i = 0; i < input.size(); ++i) {
+        unsigned char c = (unsigned char)input[i];
+        if (isalnum(c)) {
+            hasAlphaNumeric = true;
+        } else if (c != '_' && c != '+' && c != '-' && c != '.') {
+            error = "Compiler executable must contain only letters, digits, '.', '_', '+', or '-'.";
+            return false;
+        }
+    }
+    if (!hasAlphaNumeric || input[input.size() - 1] == '.') {
+        error = "Invalid compiler executable file name.";
+        return false;
+    }
+    std::string lower = lowerCopy(input);
+    if (lower.size() >= 4 && lower.substr(lower.size() - 4) == ".exe") {
+        fileName = input;
+    } else {
+        fileName = input + ".exe";
+    }
+    return true;
+}
+
+static bool parseXmlCompilerTool(const XmlNode &node, CompilerToolConfig &tool, std::string &error)
+{
+    const char *allowed[] = { "id", "kind", "bin", "executable", "path_fallback", "enabled" };
+    if (!xmlValidateAttributes(node, allowed, sizeof(allowed) / sizeof(allowed[0]), error) ||
+        !xmlValidateLeaf(node, error)) {
+        return false;
+    }
+    const XmlAttribute *idAttribute = xmlFindAttribute(node, "id");
+    const XmlAttribute *kindAttribute = xmlFindAttribute(node, "kind");
+    const XmlAttribute *executableAttribute = xmlFindAttribute(node, "executable");
+    if (idAttribute == NULL || kindAttribute == NULL || executableAttribute == NULL) {
+        error = "Each <tool> requires id, kind, and executable attributes.";
+        return false;
+    }
+    if (kindAttribute->value != "compiler") {
+        error = "Only kind=\"compiler\" tools are supported.";
+        return false;
+    }
+    if (!validCompilerId(idAttribute->value)) {
+        error = "Invalid compiler tool id.";
+        return false;
+    }
+    std::string fileName;
+    if (!normalizeCompilerFileName(executableAttribute->value, fileName, error)) {
+        return false;
+    }
+    tool = CompilerToolConfig();
+    tool.id = idAttribute->value;
+    tool.executable = fileName;
+    const XmlAttribute *binAttribute = xmlFindAttribute(node, "bin");
+    if (binAttribute != NULL) {
+        if (!validCompilerDirectory(binAttribute->value)) {
+            error = "Invalid compiler bin directory.";
+            return false;
+        }
+        tool.binDirectory = binAttribute->value;
+    }
+    const XmlAttribute *fallbackAttribute = xmlFindAttribute(node, "path_fallback");
+    if (fallbackAttribute != NULL && !xmlParseBoolean(fallbackAttribute->value, tool.pathFallback)) {
+        error = "path_fallback must be true or false.";
+        return false;
+    }
+    const XmlAttribute *enabledAttribute = xmlFindAttribute(node, "enabled");
+    if (enabledAttribute != NULL && !xmlParseBoolean(enabledAttribute->value, tool.enabled)) {
+        error = "enabled must be true or false.";
+        return false;
+    }
+    if (tool.binDirectory.empty() && !tool.pathFallback) {
+        error = "A compiler with an empty bin needs path_fallback=\"true\".";
+        return false;
+    }
+    return true;
+}
+
+static bool parseXmlConfig(const std::string &text, std::string &host, int &port, std::string &path,
+                           std::string &model, std::string &apiKey, int &maxToolRounds,
+                           int &autoCompactContextLimit, std::string &workspace,
+                           CompilerToolList &compilerTools, std::string &error)
+{
+    compilerTools = defaultCompilerTools();
+    XmlNode root;
+    XmlParser parser(text);
+    if (!parser.parse(root)) {
+        error = parser.error;
+        return false;
+    }
+    if (root.name != "harness") {
+        error = "The root element must be <harness>.";
+        return false;
+    }
+    if (!xmlValidateAttributes(root, NULL, 0, error) || !xmlOnlyWhitespace(root.text)) {
+        if (error.empty()) {
+            error = "The <harness> element cannot contain text.";
+        }
+        return false;
+    }
+
+    bool endpointSeen = false;
+    bool workspaceSeen = false;
+    bool limitsSeen = false;
+    bool toolsSeen = false;
+    CompilerToolList parsedTools;
+    for (size_t i = 0; i < root.children.size(); ++i) {
+        const XmlNode &node = root.children[i];
+        if (node.name == "endpoint") {
+            if (endpointSeen) {
+                error = "Duplicate <endpoint> element.";
+                return false;
+            }
+            endpointSeen = true;
+            const char *allowed[] = { "host", "port", "path", "model", "api_key" };
+            if (!xmlValidateAttributes(node, allowed, sizeof(allowed) / sizeof(allowed[0]), error) ||
+                !xmlValidateLeaf(node, error)) {
+                return false;
+            }
+            const XmlAttribute *attribute = xmlFindAttribute(node, "host");
+            if (attribute != NULL) {
+                host = attribute->value;
+            }
+            attribute = xmlFindAttribute(node, "port");
+            if (attribute != NULL && !parsePort(attribute->value, port)) {
+                error = "Invalid port in <endpoint>.";
+                return false;
+            }
+            attribute = xmlFindAttribute(node, "path");
+            if (attribute != NULL) {
+                path = attribute->value;
+            }
+            attribute = xmlFindAttribute(node, "model");
+            if (attribute != NULL) {
+                model = attribute->value;
+            }
+            attribute = xmlFindAttribute(node, "api_key");
+            if (attribute != NULL) {
+                apiKey = attribute->value;
+            }
+        } else if (node.name == "workspace") {
+            if (workspaceSeen) {
+                error = "Duplicate <workspace> element.";
+                return false;
+            }
+            workspaceSeen = true;
+            const char *allowed[] = { "value" };
+            if (!xmlValidateAttributes(node, allowed, sizeof(allowed) / sizeof(allowed[0]), error) ||
+                !xmlValidateLeaf(node, error)) {
+                return false;
+            }
+            const XmlAttribute *attribute = xmlFindAttribute(node, "value");
+            if (attribute != NULL) {
+                workspace = attribute->value;
+            } else {
+                workspace.clear();
+            }
+        } else if (node.name == "limits") {
+            if (limitsSeen) {
+                error = "Duplicate <limits> element.";
+                return false;
+            }
+            limitsSeen = true;
+            const char *allowed[] = { "max_tool_rounds", "auto_compact_context_limit" };
+            if (!xmlValidateAttributes(node, allowed, sizeof(allowed) / sizeof(allowed[0]), error) ||
+                !xmlValidateLeaf(node, error)) {
+                return false;
+            }
+            const XmlAttribute *attribute = xmlFindAttribute(node, "max_tool_rounds");
+            if (attribute != NULL && !parseToolRoundLimit(attribute->value, maxToolRounds)) {
+                error = "Invalid max_tool_rounds in <limits> (expected 1-1000).";
+                return false;
+            }
+            attribute = xmlFindAttribute(node, "auto_compact_context_limit");
+            if (attribute != NULL && !parseAutoCompactLimit(attribute->value, autoCompactContextLimit)) {
+                error = "Invalid auto_compact_context_limit in <limits> (expected 0-1048576).";
+                return false;
+            }
+        } else if (node.name == "tools") {
+            if (toolsSeen) {
+                error = "Duplicate <tools> element.";
+                return false;
+            }
+            toolsSeen = true;
+            if (!xmlValidateAttributes(node, NULL, 0, error) || !xmlOnlyWhitespace(node.text)) {
+                if (error.empty()) {
+                    error = "The <tools> element cannot contain text.";
+                }
+                return false;
+            }
+            for (size_t j = 0; j < node.children.size(); ++j) {
+                const XmlNode &child = node.children[j];
+                if (child.name != "tool") {
+                    error = "Only <tool> elements are allowed inside <tools>.";
+                    return false;
+                }
+                CompilerToolConfig tool;
+                if (!parseXmlCompilerTool(child, tool, error)) {
+                    return false;
+                }
+                for (size_t k = 0; k < parsedTools.size(); ++k) {
+                    if (lowerCopy(parsedTools[k].id) == lowerCopy(tool.id)) {
+                        error = "Duplicate compiler tool id '" + tool.id + "'.";
+                        return false;
+                    }
+                }
+                parsedTools.push_back(tool);
+            }
+        } else {
+            error = "Unknown element <" + node.name + "> in <harness>.";
+            return false;
+        }
+    }
+    if (toolsSeen) {
+        compilerTools = parsedTools;
+    }
+    return true;
+}
+
+static bool readConfigText(const char *fileName, std::string &text, std::string &error)
+{
+    const size_t maximumSize = 1024 * 1024;
+    FILE *file = fopen(fileName, "rb");
+    if (file == NULL) {
+        error = std::string("Could not open ") + fileName + ".";
+        return false;
+    }
+    text.clear();
+    char buffer[4096];
+    for (;;) {
+        size_t count = fread(buffer, 1, sizeof(buffer), file);
+        if (count > 0) {
+            if (text.size() > maximumSize || count > maximumSize - text.size()) {
+                error = std::string(fileName) + " is too large (maximum 1 MiB).";
+                fclose(file);
+                return false;
+            }
+            text.append(buffer, count);
+        }
+        if (count < sizeof(buffer)) {
+            if (ferror(file)) {
+                error = std::string("Could not read ") + fileName + ".";
+                fclose(file);
+                return false;
+            }
+            break;
+        }
+    }
+    fclose(file);
+    return true;
 }
 
 bool loadConfig(const char *fileName, std::string &host, int &port, std::string &path,
-                       std::string &model, std::string &apiKey, int &maxToolRounds,
-                       int &autoCompactContextLimit, std::string &workspace,
-                       std::string &compilerBin, std::string &error)
+                std::string &model, std::string &apiKey, int &maxToolRounds,
+                int &autoCompactContextLimit, std::string &workspace,
+                CompilerToolList &compilerTools, std::string &error)
 {
-    FILE *file = fopen(fileName, "rb");
-    if (file == NULL) {
+    DWORD attributes = GetFileAttributesA(fileName);
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        compilerTools = defaultCompilerTools();
         return true;
     }
-    char buffer[4096];
-    int lineNumber = 0;
-    bool valid = true;
-    while (fgets(buffer, sizeof(buffer), file) != NULL) {
-        ++lineNumber;
-        if (strchr(buffer, '\n') == NULL && !feof(file)) {
-            error = lineError(lineNumber, "line is too long.");
-            valid = false;
-            break;
-        }
-        std::string line = trimCopy(buffer);
-        if (line.empty() || line[0] == '#' || line[0] == ';') {
-            continue;
-        }
-        size_t equals = line.find('=');
-        if (equals == std::string::npos) {
-            error = lineError(lineNumber, "expected key=value.");
-            valid = false;
-            break;
-        }
-        std::string key = lowerCopy(trimCopy(line.substr(0, equals)));
-        std::string value = trimCopy(line.substr(equals + 1));
-        if (key == "host") {
-            host = value;
-        } else if (key == "port") {
-            if (!parsePort(value, port)) {
-                error = lineError(lineNumber, "invalid port.");
-                valid = false;
-                break;
-            }
-        } else if (key == "path") {
-            path = value;
-        } else if (key == "model") {
-            model = value;
-        } else if (key == "api_key") {
-            apiKey = value;
-        } else if (key == "max_tool_rounds") {
-            if (!parseToolRoundLimit(value, maxToolRounds)) {
-                error = lineError(lineNumber, "invalid max_tool_rounds (expected 1-1000).");
-                valid = false;
-                break;
-            }
-        } else if (key == "auto_compact_context_limit") {
-            if (!parseAutoCompactLimit(value, autoCompactContextLimit)) {
-                error = lineError(lineNumber, "invalid auto_compact_context_limit (expected 0-1048576).");
-                valid = false;
-                break;
-            }
-        } else if (key == "workspace") {
-            workspace = value;
-        } else if (key == "compiler_bin") {
-            compilerBin = value;
-        } else {
-            error = lineError(lineNumber, "unknown key.");
-            valid = false;
-            break;
-        }
+    if ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        error = std::string("Could not read ") + fileName + " as a configuration file.";
+        return false;
     }
-    if (ferror(file)) {
-        error = "Could not read config.txt.";
-        valid = false;
+    std::string contents;
+    if (!readConfigText(fileName, contents, error)) {
+        return false;
     }
-    fclose(file);
-    return valid;
+    if (!parseXmlConfig(contents, host, port, path, model, apiKey, maxToolRounds,
+                        autoCompactContextLimit, workspace, compilerTools, error)) {
+        error = std::string(fileName) + ": " + error;
+        return false;
+    }
+    return true;
 }
 
 bool loadSystemPrompt(const char *fileName, std::string &systemPrompt, std::string &error)
@@ -733,7 +1377,8 @@ static bool isProtectedToolName(const std::string &name)
     while (!base.empty() && (base[base.size() - 1] == ' ' || base[base.size() - 1] == '.')) {
         base.erase(base.size() - 1);
     }
-    return base == "config.txt" || base == "agents.md";
+    // Keep leftover legacy credentials protected even though config.txt is no longer read.
+    return base == "config.xml" || base == "config.txt" || base == "agents.md";
 }
 
 static bool normalizeToolPath(const std::string &input, std::string &normalized, std::string &error)
@@ -1439,7 +2084,7 @@ static void printChatHelp()
     printColoredText(stdout, CONSOLE_COLOR_HEADING, "File tools: ");
     printf("list_directory, search_files, file_info, read_file, edit_file,\n");
     printf("create_file, move_file, copy_file, create_directory, delete_file, delete_directory,\n");
-    printf("get_os_version, run_command (allowlisted gcc/g++ only; no shell).\n");
+    printf("get_os_version, run_command (allowlisted compilers from the configuration; no shell).\n");
     printf("File tools and run_command accept dry_run=true to validate without changing files.\n");
 }
 
@@ -2057,35 +2702,35 @@ static bool compilerFileExists(const std::string &path)
     return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
-static bool resolveCompilerExecutable(const std::string &executable, const std::string &workspaceRoot,
-                                      const std::string &compilerBin, std::string &resolved,
+static const CompilerToolConfig *findCompilerTool(const CompilerToolList &tools,
+                                                   const std::string &id)
+{
+    for (size_t i = 0; i < tools.size(); ++i) {
+        if (tools[i].id == id) {
+            return &tools[i];
+        }
+    }
+    return NULL;
+}
+
+static bool resolveCompilerExecutable(const std::string &toolId, const std::string &workspaceRoot,
+                                      const CompilerToolList &compilerTools, std::string &resolved,
                                       std::string &error)
 {
-    if (executable.empty() || executable.find('/') != std::string::npos ||
-        executable.find('\\') != std::string::npos || executable.find(':') != std::string::npos) {
-        error = "executable must be gcc, gcc.exe, g++, or g++.exe without a path.";
+    const CompilerToolConfig *tool = findCompilerTool(compilerTools, toolId);
+    if (tool == NULL || !tool->enabled) {
+        error = "Unknown or disabled compiler tool '" + toolId + "'.";
         return false;
     }
-    std::string base = lowerCopy(executable);
     std::string fileName;
-    if (base == "gcc" || base == "gcc.exe") {
-        fileName = "gcc.exe";
-    } else if (base == "g++" || base == "g++.exe") {
-        fileName = "g++.exe";
-    } else {
-        error = "Only gcc and g++ compilers are allowed.";
+    if (!normalizeCompilerFileName(tool->executable, fileName, error) ||
+        !validCompilerDirectory(tool->binDirectory)) {
         return false;
     }
-    if (compilerBin.find('\0') != std::string::npos ||
-        compilerBin.find('\r') != std::string::npos ||
-        compilerBin.find('\n') != std::string::npos) {
-        error = "Invalid compiler_bin.";
-        return false;
-    }
-    if (!compilerBin.empty()) {
+    if (!tool->binDirectory.empty()) {
         char configuredPath[1024];
-        DWORD configuredLength = GetFullPathNameA(compilerBin.c_str(), (DWORD)sizeof(configuredPath),
-                                                  configuredPath, NULL);
+        DWORD configuredLength = GetFullPathNameA(tool->binDirectory.c_str(),
+                                                  (DWORD)sizeof(configuredPath), configuredPath, NULL);
         if (configuredLength > 0 && configuredLength < sizeof(configuredPath)) {
             std::string directory(configuredPath, (size_t)configuredLength);
             std::string candidate = joinToolPath(directory, fileName);
@@ -2093,18 +2738,20 @@ static bool resolveCompilerExecutable(const std::string &executable, const std::
                 resolved = candidate;
                 return true;
             }
+        } else if (!tool->pathFallback) {
+            error = "Could not resolve the configured compiler directory.";
+            return false;
         }
     }
+    if (!tool->pathFallback) {
+        error = "Could not find " + fileName + " in the configured compiler directory.";
+        return false;
+    }
+
     char path[1024];
-    DWORD length = SearchPathA(NULL, fileName.c_str(), "exe", (DWORD)sizeof(path), path, NULL);
+    DWORD length = SearchPathA(NULL, fileName.c_str(), NULL, (DWORD)sizeof(path), path, NULL);
     if (length == 0 || length >= sizeof(path)) {
-        error = "Could not find ";
-        error += fileName;
-        if (compilerBin.empty()) {
-            error += " on PATH.";
-        } else {
-            error += " in compiler_bin or on PATH.";
-        }
+        error = "Could not find " + fileName + " on PATH for compiler '" + tool->id + "'.";
         return false;
     }
     resolved.assign(path, (size_t)length);
@@ -2358,12 +3005,33 @@ static std::string formatCommandResult(const std::string &commandLine, const std
 }
 
 static bool runCommandTool(const std::string &arguments, const std::string &workspaceRoot,
-                           const std::string &compilerBin, std::string &result, std::string &error)
+                           const CompilerToolList &compilerTools, std::string &result,
+                           std::string &error)
 {
-    std::string executable;
-    if (!toolArgumentString(arguments, "executable", executable)) {
-        error = "run_command requires executable.";
+    std::string toolId;
+    bool toolPresent = false;
+    if (!toolOptionalStringArgument(arguments, "tool", toolId, toolPresent, error)) {
         return false;
+    }
+    std::string legacyExecutable;
+    bool legacyPresent = false;
+    if (!toolOptionalStringArgument(arguments, "executable", legacyExecutable, legacyPresent, error)) {
+        return false;
+    }
+    if (toolPresent == legacyPresent) {
+        error = toolPresent ? "Specify only one of tool or executable." : "run_command requires tool.";
+        return false;
+    }
+    if (!toolPresent) {
+        toolId = legacyExecutable;
+        if (findCompilerTool(compilerTools, toolId) == NULL) {
+            std::string base = lowerCopy(toolId);
+            if (base == "gcc" || base == "gcc.exe") {
+                toolId = "gcc";
+            } else if (base == "g++" || base == "g++.exe") {
+                toolId = "g++";
+            }
+        }
     }
     std::vector<std::string> args;
     if (!toolArgumentStringArray(arguments, "args", args, error)) {
@@ -2394,7 +3062,7 @@ static bool runCommandTool(const std::string &arguments, const std::string &work
         return false;
     }
     std::string resolvedExecutable;
-    if (!resolveCompilerExecutable(executable, workspaceRoot, compilerBin, resolvedExecutable, error)) {
+    if (!resolveCompilerExecutable(toolId, workspaceRoot, compilerTools, resolvedExecutable, error)) {
         return false;
     }
     std::string commandLine;
@@ -2485,13 +3153,14 @@ static bool runCommandTool(const std::string &arguments, const std::string &work
 }
 
 static bool executeHarnessTool(const ToolCall &call, const std::string &workspaceRoot,
-                               const std::string &compilerBin, std::string &result, std::string &error)
+                               const CompilerToolList &compilerTools, std::string &result,
+                               std::string &error)
 {
     if (call.name == "get_os_version") {
         return getOsVersionTool(result, error);
     }
     if (call.name == "run_command") {
-        return runCommandTool(call.arguments, workspaceRoot, compilerBin, result, error);
+        return runCommandTool(call.arguments, workspaceRoot, compilerTools, result, error);
     }
     bool dryRun = false;
     bool mutation = call.name == "edit_file" || call.name == "create_file" ||
@@ -2637,13 +3306,13 @@ static bool executeHarnessTool(const ToolCall &call, const std::string &workspac
     return false;
 }
 
-static std::string toolDefinitionsJson()
+static std::string toolDefinitionsJson(const CompilerToolList &compilerTools)
 {
     std::string tools = "[";
     tools += "{\"type\":\"function\",\"function\":{\"name\":\"list_directory\",\"description\":\"List files and directories using a path relative to the workspace directory. Returns at most 200 sorted entries.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}";
     tools += ",{\"type\":\"function\",\"function\":{\"name\":\"search_files\",\"description\":\"Recursively search file names for a case-insensitive substring. Returns at most 100 workspace-relative matches and skips config files and .git.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"}},\"required\":[\"path\",\"query\"]}}}";
     tools += ",{\"type\":\"function\",\"function\":{\"name\":\"file_info\",\"description\":\"Return the type, size, and basic attributes of a file or directory.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}";
-    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read a text file using a path relative to the workspace directory. config.txt and agents.md are blocked.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}";
+    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read a text file using a path relative to the workspace directory. Local configuration files and agents.md are blocked.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}";
     tools += ",{\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"description\":\"Replace exactly one occurrence of old_string in a text file. For an empty file, use an empty old_string and put initial content in new_string. Line breaks are normalized to CRLF. Set dry_run to true to validate without writing.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_string\":{\"type\":\"string\"},\"new_string\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"old_string\",\"new_string\"]}}}";
     tools += ",{\"type\":\"function\",\"function\":{\"name\":\"create_file\",\"description\":\"Create a new text file with the supplied content. Fails if the file already exists. Line breaks are normalized to CRLF. Set dry_run to true to validate without writing.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"content\"]}}}";
     tools += ",{\"type\":\"function\",\"function\":{\"name\":\"move_file\",\"description\":\"Move or rename a file using paths relative to the workspace directory. Fails if the source does not exist or the destination already exists. Set dry_run to true to validate without moving.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"source_path\":{\"type\":\"string\"},\"destination_path\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"source_path\",\"destination_path\"]}}}";
@@ -2651,14 +3320,34 @@ static std::string toolDefinitionsJson()
     tools += ",{\"type\":\"function\",\"function\":{\"name\":\"create_directory\",\"description\":\"Create a directory and any missing parent directories. Fails if the path already exists. Set dry_run to true to validate without creating.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}}}";
     tools += ",{\"type\":\"function\",\"function\":{\"name\":\"delete_file\",\"description\":\"Delete a file using a path relative to the workspace directory. Set dry_run to true to validate without deleting.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}}}";
     tools += ",{\"type\":\"function\",\"function\":{\"name\":\"delete_directory\",\"description\":\"Delete an empty directory using a path relative to the workspace directory. Fails if the directory is not empty. Set dry_run to true to validate without deleting.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}}}";
-    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"run_command\",\"description\":\"Run an allowlisted compiler directly without a shell. Only gcc/g++ are allowed. args is an array of literal strings; pipes, redirection, and shell operators are not supported. Optional cwd is workspace-relative. timeout_ms defaults to 60000 and is capped at 300000. Set dry_run to validate without executing.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"executable\":{\"type\":\"string\",\"enum\":[\"gcc\",\"gcc.exe\",\"g++\",\"g++.exe\"]},\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":300000},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"executable\"]}}}";
+    std::string compilerIds = "[";
+    bool firstCompiler = true;
+    for (size_t i = 0; i < compilerTools.size(); ++i) {
+        if (!compilerTools[i].enabled) {
+            continue;
+        }
+        if (!firstCompiler) {
+            compilerIds += ",";
+        }
+        compilerIds += "\"";
+        compilerIds += jsonEscape(compilerTools[i].id);
+        compilerIds += "\"";
+        firstCompiler = false;
+    }
+    compilerIds += "]";
+    if (!firstCompiler) {
+        tools += ",{\"type\":\"function\",\"function\":{\"name\":\"run_command\",\"description\":\"Run an allowlisted compiler from the configuration directly without a shell. tool is the configured compiler ID; args is an array of literal strings; pipes, redirection, and shell operators are not supported. Optional cwd is workspace-relative. timeout_ms defaults to 60000 and is capped at 300000. Set dry_run to validate without executing.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"tool\":{\"type\":\"string\",\"enum\":";
+        tools += compilerIds;
+        tools += "},\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":300000},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"tool\"]}}}";
+    }
     tools += ",{\"type\":\"function\",\"function\":{\"name\":\"get_os_version\",\"description\":\"Return the Windows version and guidance for text-file line endings. Call before editing files on legacy Windows.\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}";
     tools += "]";
     return tools;
 }
 
 static std::string buildRequestJson(const std::string &model, const std::string &systemPrompt,
-                                    const std::vector<ChatMessage> &messages)
+                                    const std::vector<ChatMessage> &messages,
+                                    const CompilerToolList &compilerTools)
 {
     std::string json = "{\"model\":\"";
     json += jsonEscape(model);
@@ -2692,7 +3381,7 @@ static std::string buildRequestJson(const std::string &model, const std::string 
         first = false;
     }
     json += "],\"tools\":";
-    json += toolDefinitionsJson();
+    json += toolDefinitionsJson(compilerTools);
     json += ",\"tool_choice\":\"auto\",\"stream\":false}";
     return json;
 }
@@ -2932,7 +3621,7 @@ bool compactMessages(const std::string &host, int port, const std::string &path,
 bool chatTurn(const std::string &host, int port, const std::string &path,
                      const std::string &apiKey, const std::string &model,
                      const std::string &systemPrompt, const std::string &workspaceRoot,
-                     const std::string &compilerBin, std::vector<ChatMessage> &history,
+                     const CompilerToolList &compilerTools, std::vector<ChatMessage> &history,
                      const std::string &prompt, int maxToolRounds,
                      int autoCompactContextLimit, TokenUsage &lastUsage,
                      TokenUsage &sessionUsage, TokenUsage &totalUsage, std::string &error)
@@ -2945,7 +3634,7 @@ bool chatTurn(const std::string &host, int port, const std::string &path,
     bool compactionAttempted = false;
 
     for (int round = 0; round < maxToolRounds; ++round) {
-        std::string json = buildRequestJson(model, systemPrompt, messages);
+        std::string json = buildRequestJson(model, systemPrompt, messages, compilerTools);
         if (autoCompactContextLimit > 0 && !compactionAttempted) {
             size_t tokenCount = 0;
             if (!countRequestTokens(host, port, apiKey, json, tokenCount, error)) {
@@ -2958,7 +3647,7 @@ bool chatTurn(const std::string &host, int port, const std::string &path,
                     return false;
                 }
                 if (compacted) {
-                    json = buildRequestJson(model, systemPrompt, messages);
+                    json = buildRequestJson(model, systemPrompt, messages, compilerTools);
                     emitHarnessOutput("[autocompaction]\n", HARNESS_OUTPUT_PROMPT);
                 }
             }
@@ -3015,7 +3704,7 @@ bool chatTurn(const std::string &host, int port, const std::string &path,
             emitHarnessOutput(toolLabel, HARNESS_OUTPUT_TOOL);
             std::string result;
             std::string toolError;
-            if (!executeHarnessTool(calls[i], workspaceRoot, compilerBin, result, toolError)) {
+            if (!executeHarnessTool(calls[i], workspaceRoot, compilerTools, result, toolError)) {
                 result = toolError;
             }
             ChatMessage toolMessage;
@@ -3148,7 +3837,7 @@ int main(int argc, char **argv)
     std::string model;
     std::string apiKey;
     std::string workspace;
-    std::string compilerBin = "C:\\Dev-Cpp\\bin";
+    CompilerToolList compilerTools;
     int maxToolRounds = 32;
     int autoCompactContextLimit = 0;
     std::string configFile;
@@ -3159,12 +3848,12 @@ int main(int argc, char **argv)
         return 2;
     }
     std::string configPath;
-    if (!getHarnessFilePath(configFile, "config.txt", configPath, configError)) {
+    if (!getHarnessFilePath(configFile, "config.xml", configPath, configError)) {
         fprintf(stderr, "%s\n", configError.c_str());
         return 2;
     }
     if (!loadConfig(configPath.c_str(), host, port, path, model, apiKey, maxToolRounds,
-                    autoCompactContextLimit, workspace, compilerBin, configError)) {
+                    autoCompactContextLimit, workspace, compilerTools, configError)) {
         fprintf(stderr, "%s\n", configError.c_str());
         return 2;
     }
@@ -3267,11 +3956,11 @@ int main(int argc, char **argv)
         }
     }
     if (apiKey.empty()) {
-        fprintf(stderr, "Set api_key in config.txt or OPENAI_API_KEY before running the harness.\n");
+        fprintf(stderr, "Set api_key in config.xml or OPENAI_API_KEY before running the harness.\n");
         return 2;
     }
     if (model.empty()) {
-        fprintf(stderr, "Set model in config.txt, OPENAI_MODEL, or use -m <model>.\n");
+        fprintf(stderr, "Set model in config.xml, OPENAI_MODEL, or use -m <model>.\n");
         return 2;
     }
     if (containsLineBreak(host) || host.find(' ') != std::string::npos) {
@@ -3327,7 +4016,7 @@ int main(int argc, char **argv)
     resetConsoleColor(stdout);
     if (!initialPrompt.empty()) {
         std::string error;
-        if (!chatTurn(host, port, path, apiKey, model, systemPrompt, workspaceRoot, compilerBin, history, initialPrompt, maxToolRounds, autoCompactContextLimit, lastUsage, sessionUsage, totalUsage, error)) {
+        if (!chatTurn(host, port, path, apiKey, model, systemPrompt, workspaceRoot, compilerTools, history, initialPrompt, maxToolRounds, autoCompactContextLimit, lastUsage, sessionUsage, totalUsage, error)) {
             printError(error);
         }
     }
@@ -3389,7 +4078,7 @@ int main(int argc, char **argv)
             continue;
         }
         std::string error;
-        if (!chatTurn(host, port, path, apiKey, model, systemPrompt, workspaceRoot, compilerBin, history, input, maxToolRounds, autoCompactContextLimit, lastUsage, sessionUsage, totalUsage, error)) {
+        if (!chatTurn(host, port, path, apiKey, model, systemPrompt, workspaceRoot, compilerTools, history, input, maxToolRounds, autoCompactContextLimit, lastUsage, sessionUsage, totalUsage, error)) {
             printError(error);
         }
     }

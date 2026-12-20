@@ -25,6 +25,21 @@ struct TokenUsage
     }
 };
 
+struct CompilerToolConfig
+{
+    std::string id;
+    std::string binDirectory;
+    std::string executable;
+    bool pathFallback;
+    bool enabled;
+
+    CompilerToolConfig() : pathFallback(true), enabled(true)
+    {
+    }
+};
+
+typedef std::vector<CompilerToolConfig> CompilerToolList;
+
 enum HarnessOutputKind
 {
     HARNESS_OUTPUT_NORMAL,
@@ -45,7 +60,7 @@ bool resolveWorkspaceDirectory(const std::string &workspace, std::string &root,
 bool loadConfig(const char *fileName, std::string &host, int &port, std::string &path,
                 std::string &model, std::string &apiKey, int &maxToolRounds,
                 int &autoCompactContextLimit, std::string &workspace,
-                std::string &compilerBin, std::string &error);
+                CompilerToolList &compilerTools, std::string &error);
 bool loadSystemPrompt(const char *fileName, std::string &systemPrompt, std::string &error);
 bool compactMessages(const std::string &host, int port, const std::string &path,
                      const std::string &apiKey, const std::string &model,
@@ -55,7 +70,7 @@ bool compactMessages(const std::string &host, int port, const std::string &path,
 bool chatTurn(const std::string &host, int port, const std::string &path,
               const std::string &apiKey, const std::string &model,
               const std::string &systemPrompt, const std::string &workspaceRoot,
-              const std::string &compilerBin, std::vector<ChatMessage> &history,
+              const CompilerToolList &compilerTools, std::vector<ChatMessage> &history,
               const std::string &prompt, int maxToolRounds,
               int autoCompactContextLimit, TokenUsage &lastUsage,
               TokenUsage &sessionUsage, TokenUsage &totalUsage, std::string &error);

@@ -51,7 +51,7 @@ struct GuiState
     std::string apiKey;
     std::string systemPrompt;
     std::string workspace;
-    std::string compilerBin;
+    CompilerToolList compilerTools;
     int maxToolRounds;
     int autoCompactContextLimit;
     std::vector<ChatMessage> history;
@@ -68,7 +68,7 @@ struct GuiState
                  clearButton(NULL), historyButton(NULL), compactButton(NULL),
                  statsButton(NULL), helpButton(NULL), workspaceLabel(NULL),
                  workspaceEdit(NULL), workspaceButton(NULL), statusLabel(NULL), inputProc(NULL),
-                 port(9931), compilerBin("C:\\Dev-Cpp\\bin"), maxToolRounds(32), autoCompactContextLimit(0),
+                 port(9931), maxToolRounds(32), autoCompactContextLimit(0),
                  inputHistoryIndex(0), busy(false), closeAfterWork(false)
     {
     }
@@ -448,7 +448,7 @@ static DWORD WINAPI GuiWorker(LPVOID parameter)
     if (request->kind == GUI_WORKER_CHAT) {
         result->success = chatTurn(state->host, state->port, state->path, state->apiKey,
                                    state->model, state->systemPrompt, state->workspace,
-                                   state->compilerBin, state->history,
+                                   state->compilerTools, state->history,
                                    request->prompt, state->maxToolRounds,
                                    state->autoCompactContextLimit, state->lastUsage,
                                    state->sessionUsage, state->totalUsage, error);
@@ -562,7 +562,7 @@ static std::string GuiHelpText()
            "Use the up and down arrow keys to recall input.\n"
            "File tools: list_directory, search_files, file_info, read_file, edit_file,\n"
            "create_file, move_file, copy_file, create_directory, delete_file, delete_directory,\n"
-           "get_os_version, run_command (allowlisted gcc/g++ only; no shell).\n"
+           "get_os_version, run_command (allowlisted compilers from the configuration; no shell).\n"
            "File tools and run_command accept dry_run=true.\n";
 }
 
@@ -837,12 +837,12 @@ static bool GuiContainsLineBreak(const std::string &value)
 static bool GuiLoadConfiguration(GuiState *state, std::string &error)
 {
     std::string configPath;
-    if (!getHarnessFilePath(std::string(), "config.txt", configPath, error)) {
+    if (!getHarnessFilePath(std::string(), "config.xml", configPath, error)) {
         return false;
     }
     if (!loadConfig(configPath.c_str(), state->host, state->port, state->path, state->model,
                     state->apiKey, state->maxToolRounds, state->autoCompactContextLimit,
-                    state->workspace, state->compilerBin, error)) {
+                    state->workspace, state->compilerTools, error)) {
         return false;
     }
     const char *environmentModel = getenv("OPENAI_MODEL");
@@ -854,11 +854,11 @@ static bool GuiLoadConfiguration(GuiState *state, std::string &error)
         state->apiKey = environmentKey;
     }
     if (state->apiKey.empty()) {
-        error = "Set api_key in config.txt or OPENAI_API_KEY before running the harness.";
+        error = "Set api_key in config.xml or OPENAI_API_KEY before running the harness.";
         return false;
     }
     if (state->model.empty()) {
-        error = "Set model in config.txt or OPENAI_MODEL before running the harness.";
+        error = "Set model in config.xml or OPENAI_MODEL before running the harness.";
         return false;
     }
     if (GuiContainsLineBreak(state->host) || state->host.find(' ') != std::string::npos) {

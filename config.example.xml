@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<harness>
+  <!-- OpenAI-compatible endpoint. Replace the placeholder and credentials. -->
+  <endpoint host="example.invalid" port="9931" path="/v1/chat/completions"
+            model="" api_key=""/>
+
+  <!-- Optional file-tool workspace; empty uses the current directory. -->
+  <workspace value=""/>
+  <limits max_tool_rounds="32" auto_compact_context_limit="0"/>
+
+  <!-- One entry per compiler executable. An empty bin uses PATH only. -->
+  <tools>
+    <tool id="gcc" kind="compiler" bin="C:\Dev-Cpp\bin"
+          executable="gcc.exe" path_fallback="true"/>
+    <tool id="g++" kind="compiler" bin="C:\Dev-Cpp\bin"
+          executable="g++.exe" path_fallback="true"/>
+  </tools>
+</harness>

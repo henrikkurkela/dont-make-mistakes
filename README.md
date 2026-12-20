@@ -30,7 +30,7 @@ The harness is written in C++98 and uses Winsock 1.1, avoiding modern Windows AP
   - `delete_file`
   - `delete_directory`
   - `get_os_version`
-  - `run_command` (restricted to `gcc`/`g++`, with no shell)
+  - `run_command` (restricted to configured compilers, with no shell)
 - Automatic tool-call loop: the model can inspect and change workspace files, receive tool results, and continue until it gives a final answer
 - Optional token-based autocompaction of older conversation history
 - Token usage statistics with `/stats`
@@ -50,8 +50,8 @@ Automatic file and command tools require an endpoint that supports OpenAI-compat
 
 ## Setup
 
-1. Copy `config.example.txt` to `config.txt` beside the executable (`harness.exe` or `harness_gui.exe`), or use the CLI's `-c` option to select another config file.
-2. Fill in `model` and `api_key`, and adjust `host`, `port`, `path`, and optionally `workspace` if needed.
+1. Copy `config.example.xml` to `config.xml` beside the executable (`harness.exe` or `harness_gui.exe`), or use the CLI's `-c` option to select another config file.
+2. Fill in the endpoint's `model` and `api_key` attributes, and adjust `host`, `port`, `path`, and optionally `workspace` if needed.
 3. Optionally copy `agents.example.md` to `agents.md` beside the executable (or use the CLI's `-a` option to select another system-prompt file) and add a system prompt.
 4. Build from this directory using your MinGW toolchain. The default target builds both frontends:
 
@@ -80,27 +80,36 @@ Automatic file and command tools require an endpoint that supports OpenAI-compat
 
    If the executable is not on `PATH`, use its full path or a shortcut.
 
-Both frontends look for `config.txt` and `agents.md` beside the executable by default. The CLI can override those locations with `-c` and `-a`, and select the workspace with `-w`. File tools use the workspace selected by `workspace` or `-w`; if that is empty, they use the current working directory. The GUI provides a **Workspace** field and **Browse...** button for choosing it and uses the default config and system-prompt locations. The GUI uses the same configuration values and environment overrides as the CLI; an optional command-line prompt is sent after the window opens.
+Both frontends look for `config.xml` and `agents.md` beside the executable by default. Configuration is XML only. The CLI can override the configuration location with `-c`, the system-prompt location with `-a`, and select the workspace with `-w`. File tools use the workspace selected by `workspace` or `-w`; if that is empty, they use the current working directory. The GUI provides a **Workspace** field and **Browse...** button for choosing it and uses the default config and system-prompt locations. The GUI uses the same configuration values and environment overrides as the CLI; an optional command-line prompt is sent after the window opens.
 
 ## Configuration
 
-`config.txt` uses `key=value` lines:
+`config.xml` uses XML elements and attributes:
 
-```text
-host=example.invalid
-port=9931
-path=/v1/chat/completions
-workspace=C:\work\project
-compiler_bin=C:\Dev-Cpp\bin
-max_tool_rounds=32
-auto_compact_context_limit=0
-model=your-model-name
-api_key=your-api-key
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<harness>
+  <endpoint host="example.invalid" port="9931" path="/v1/chat/completions"
+            model="your-model-name" api_key="your-api-key"/>
+  <workspace value="C:\work\project"/>
+  <limits max_tool_rounds="32" auto_compact_context_limit="0"/>
+  <tools>
+    <tool id="gcc" kind="compiler" bin="C:\Dev-Cpp\bin"
+          executable="gcc.exe" path_fallback="true"/>
+    <tool id="g++" kind="compiler" bin="C:\Dev-Cpp\bin"
+          executable="g++.exe" path_fallback="true"/>
+  </tools>
+</harness>
 ```
 
-Supported keys are `host`, `port`, `path`, `workspace`, `compiler_bin`, `model`, `api_key`, `max_tool_rounds`, and `auto_compact_context_limit`. The tool-round limit defaults to `32` and must be between `1` and `1000`. The autocompaction limit defaults to `0` (disabled) and accepts values from `0` through `1048576` tokens. `workspace` is the directory used by file tools; it may be absolute or relative to the current directory. If it is empty or omitted, the current working directory is used. The executable directory is not implicitly used as the workspace. `compiler_bin` is the directory containing `gcc.exe` and `g++.exe`; it defaults to `C:\Dev-Cpp\bin`. If the requested compiler is not found there, the harness tries PATH. Set `compiler_bin` to empty to use PATH only. Relative compiler paths are resolved from the current directory. An explicitly configured compiler directory is trusted configuration; compiler binaries found through PATH in the workspace or current directory are still rejected.
+- `<endpoint>` supports `host`, `port`, `path`, `model`, and `api_key`. The host must be reachable from the Windows 9x machine. `example.invalid` is a non-resolving placeholder; `127.0.0.1` only works when the endpoint runs on that same machine.
+- `<workspace value="...">` is the directory used by file tools. It may be absolute or relative to the current directory. If it is empty or omitted, the current working directory is used; the executable directory is not implicitly used as the workspace.
+- `<limits>` supports `max_tool_rounds` (default `32`, range `1`-`1000`) and `auto_compact_context_limit` (default `0`, range `0`-`1048576` tokens).
+- `<tools>` contains repeated compiler entries. Each entry has a unique logical `id`, `kind="compiler"`, an `executable` file name, and optionally `bin`, `path_fallback`, and `enabled`. The `executable` may omit `.exe`. `bin` is its directory; an empty `bin` uses PATH only. `path_fallback` defaults to `true`, and `enabled` defaults to `true`.
+- If `<tools>` is omitted, the default registry contains `gcc` and `g++` in `C:\Dev-Cpp\bin` with PATH fallback. If `<tools>` is present, its entries replace that default registry; an empty `<tools/>` disables `run_command`.
+- Relative compiler directories are resolved from the current directory. An explicitly configured directory is trusted configuration; compiler binaries found through PATH in the workspace or current directory are still rejected.
 
-`host` must be an address reachable from the Windows 9x machine. `example.invalid` is a non-resolving placeholder; replace it with your endpoint's hostname or IP address. `127.0.0.1` only works when the endpoint runs on that same machine.
+`config.xml` is the only supported configuration format; the old `key=value` `config.txt` format is not read. The XML reader supports standard XML entities but does not process DTDs or external entities.
 
 Environment variables `OPENAI_MODEL` and `OPENAI_API_KEY` can override the file values. Command-line options override both:
 
@@ -118,18 +127,18 @@ Relative paths supplied through `-c`, `-a`, or `workspace` are resolved from the
 
 An optional command-line prompt is sent as the first message before entering interactive chat.
 
-Precedence: command line > environment variables > `config.txt` > defaults.
+Precedence: command line > environment variables > configuration file > defaults.
 
 ## Autocompaction
 
-Set `auto_compact_context_limit` to a positive token threshold to enable automatic compaction. Before requests, the harness uses Basalt's `/apply-template` and `/api/extra/tokencount` APIs to count the exact rendered prompt. When the count reaches the threshold, it asks the model to summarize older history in bounded chunks, retains recent user turns and their tool-call sequences, and continues. At most one compaction is attempted per chat turn; the threshold is a trigger rather than a hard context cap. Omitting the key or setting it to `0` disables compaction.
+Set `auto_compact_context_limit` to a positive token threshold to enable automatic compaction. Before requests, the harness uses Basalt's `/apply-template` and `/api/extra/tokencount` APIs to count the exact rendered prompt. When the count reaches the threshold, it asks the model to summarize older history in bounded chunks, retains recent user turns and their tool-call sequences, and continues. At most one compaction is attempted per chat turn; the threshold is a trigger rather than a hard context cap. Omitting the attribute or setting it to `0` disables compaction.
 
 ## File and command tools
 
-File tools use paths relative to the selected workspace directory, not the executable directory. Absolute paths and parent-directory traversal are rejected. `config.txt` and `agents.md` are blocked to avoid exposing local configuration.
+File tools use paths relative to the selected workspace directory, not the executable directory. Absolute paths and parent-directory traversal are rejected. Local configuration files and `agents.md` are blocked to avoid exposing local configuration or credentials.
 
 - `list_directory`: list a directory with `D` for directories and `F` for files. Results are sorted and limited to 200 entries.
-- `search_files`: recursively find file names containing `query` (case-insensitive). Results are workspace-relative, limited to 100 matches, and skip `config.txt`, `agents.md`, and `.git`.
+- `search_files`: recursively find file names containing `query` (case-insensitive). Results are workspace-relative, limited to 100 matches, and skip local configuration files, `agents.md`, and `.git`.
 - `file_info`: report the type, size, read-only, hidden, and system attributes of a file or directory.
 - `read_file`: read a text file and return its contents.
 - `edit_file`: replace exactly one occurrence of `old_string`. For an empty file, use an empty `old_string` and put the initial content in `new_string`.
@@ -144,7 +153,7 @@ File tools use paths relative to the selected workspace directory, not the execu
 
 All mutating file tools and `run_command` accept `dry_run=true` to validate the operation without changing anything. Text writes normalize line breaks to CRLF and use a temporary file plus replacement to reduce the risk of corrupting the original. Text file tools currently accept files up to 4 MiB.
 
-`run_command` accepts `executable` (`gcc`, `gcc.exe`, `g++`, or `g++.exe`), an optional `args` array of strings, an optional workspace-relative `cwd`, `timeout_ms` (default `60000`, maximum `300000`), and `dry_run`. It invokes the compiler directly without a shell; pipes, redirection, and shell operators are rejected. `compiler_bin` selects the compiler directory, defaulting to `C:\Dev-Cpp\bin`, with PATH fallback. Compiler binaries found through PATH in the workspace or current directory are rejected; an explicit `compiler_bin` is trusted configuration. Output is capped at 64 KiB per stream, and nonzero exits and timeouts are returned to the model. Compiler commands can still modify files, so use dry runs and backups.
+`run_command` accepts `tool` (a configured compiler ID), an optional `args` array of strings, an optional workspace-relative `cwd`, `timeout_ms` (default `60000`, maximum `300000`), and `dry_run`. Only enabled `<tool kind="compiler">` entries are advertised to the model; linker entries are not supported. The legacy `executable` field is also accepted for the old `gcc`, `gcc.exe`, `g++`, and `g++.exe` aliases. The harness invokes the selected compiler directly without a shell; pipes, redirection, and shell operators are rejected. Compiler binaries found through PATH in the workspace or current directory are rejected; an explicitly configured `bin` directory is trusted configuration. Output is capped at 64 KiB per stream, and nonzero exits and timeouts are returned to the model. Compiler commands can still modify files, so use dry runs and backups.
 
 Keep backups or version control around important files, especially when using `edit_file`, `move_file`, `delete_file`, or `delete_directory`.
 
@@ -165,8 +174,8 @@ Use the up and down arrow keys to recall submitted input. ESC also quits the CLI
 - `harness_core.h`: shared core API used by both frontends
 - `gui.cpp`: native Win32 GUI frontend
 - `Makefile`: MinGW build rules for CLI and GUI executables
-- `config.example.txt`: unfilled configuration template
+- `config.example.xml`: unfilled XML configuration template
 - `agents.example.md`: empty system-prompt template
 - `.gitignore`: ignores local configs and build artifacts
 
-Local `config.txt` and `agents.md` files are intentionally ignored by Git so secrets and personal prompts are not committed accidentally.
+Local `config.xml` and `agents.md` files are intentionally ignored by Git so secrets and personal prompts are not committed accidentally. Any leftover legacy `config.txt` also remains ignored to protect old credentials.
