@@ -20,6 +20,7 @@ The harness is written in C++98 and uses Winsock 1.1, avoiding modern Windows AP
 - Native model tool calling:
   - `list_directory`
   - `search_files`
+  - `search_content`
   - `file_info`
   - `read_file`
   - `edit_file`
@@ -60,6 +61,8 @@ Automatic file and command tools require an endpoint that supports OpenAI-compat
    ```
 
    Build only the CLI or GUI with `mingw32-make.exe cli` or `mingw32-make.exe gui`. The individual `harness.exe` and `harness_gui.exe` targets also work.
+
+   Build the separate regression executable with `mingw32-make.exe tests`, or build and run it with `mingw32-make.exe test`. The test executable is not linked into either production frontend.
 
    If your MinGW directory differs from the Makefile default, override it:
    ```bat
@@ -141,6 +144,7 @@ File tools use paths relative to the selected workspace directory, not the execu
 
 - `list_directory`: list a directory with `D` for directories and `F` for files. Results are sorted and limited to 200 entries.
 - `search_files`: recursively find file names containing `query` (case-insensitive). Results are workspace-relative, limited to 100 matches, and skip local configuration files, `agents.md`, and `.git`.
+- `search_content`: recursively search file contents for a literal ASCII case-insensitive `query`. `path` is optional and defaults to the workspace root; it may select a directory or one file. Returns up to 100 matching lines as `path:line: snippet`, with sorted results, 200-byte snippets, and a 64 KiB output cap. It skips binary, protected, unreadable, reparse-point, and oversized files. Initial limits are 1,000 visited entries, depth 32, and 4 MiB per file. It is read-only, requires no approval prompt, and writes no index or audit data.
 - `file_info`: report the type, size, read-only, hidden, and system attributes of a file or directory.
 - `read_file`: read a text file and return its contents.
 - `edit_file`: replace exactly one occurrence of `old_string`. For an empty file, use an empty `old_string` and put the initial content in `new_string`.
@@ -175,7 +179,9 @@ Use the up and down arrow keys to recall submitted input. ESC also quits the CLI
 - `main.cpp`: shared harness core and CLI frontend
 - `harness_core.h`: shared core API used by both frontends
 - `gui.cpp`: native Win32 GUI frontend
-- `Makefile`: MinGW build rules for CLI and GUI executables
+- `Makefile`: MinGW build rules for CLI, GUI, and the separate regression executable
+- `tests/test_main.cpp`: reusable C++98 regression tests
+- `tests/README.md`: regression-test build, run, and manual-testing notes
 - `config.example.xml`: unfilled XML configuration template
 - `agents.example.md`: empty system-prompt template
 - `.gitignore`: ignores local configs and build artifacts

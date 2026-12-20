@@ -1994,6 +1994,308 @@ static bool searchFilesTool(const std::string &fullPath, const std::string &rela
     return true;
 }
 
+static char asciiLowerChar(char c)
+{
+    if (c >= 'A' && c <= 'Z') {
+        return (char)(c - 'A' + 'a');
+    }
+    return c;
+}
+
+static std::string asciiLowerCopy(const std::string &value)
+{
+    std::string result = value;
+    for (size_t i = 0; i < result.size(); ++i) {
+        result[i] = asciiLowerChar(result[i]);
+    }
+    return result;
+}
+
+struct ContentSearchMatch
+{
+    std::string path;
+    size_t line;
+    std::string snippet;
+};
+
+struct ContentSearchContext
+{
+    std::string query;
+    size_t visited;
+    size_t skipped;
+    bool truncated;
+    std::vector<ContentSearchMatch> matches;
+
+    ContentSearchContext() : visited(0), skipped(0), truncated(false)
+    {
+    }
+};
+
+static bool contentSearchStopped(const ContentSearchContext &context, int depth)
+{
+    return context.truncated || context.visited >= 1000 || depth > 32;
+}
+
+static std::string contentSearchSnippet(const std::string &line)
+{
+    std::string result = line;
+    for (size_t i = 0; i < result.size(); ++i) {
+        unsigned char c = (unsigned char)result[i];
+        if (c < 32 || c == 127) {
+            result[i] = ' ';
+        }
+    }
+    if (result.size() > 200) {
+        result = result.substr(0, 197) + "...";
+    }
+    return result;
+}
+
+static void contentSearchAddMatch(ContentSearchContext &context, const std::string &path,
+                                  size_t lineNumber, const std::string &line)
+{
+    if (context.matches.size() >= 100) {
+        context.truncated = true;
+        return;
+    }
+    ContentSearchMatch match;
+    match.path = path;
+    match.line = lineNumber;
+    match.snippet = contentSearchSnippet(line);
+    context.matches.push_back(match);
+    if (context.matches.size() >= 100) {
+        context.truncated = true;
+    }
+}
+
+static bool contentSearchFile(const std::string &fullPath, const std::string &relativePath,
+                              ContentSearchContext &context, bool required,
+                              std::string &error)
+{
+    std::string content;
+    std::string readError;
+    if (!readToolFile(fullPath, content, readError)) {
+        if (required) {
+            error = readError;
+            return false;
+        }
+        ++context.skipped;
+        return true;
+    }
+    if (content.find('\0') != std::string::npos) {
+        return true;
+    }
+
+    size_t lineStart = 0;
+    size_t lineNumber = 1;
+    while (lineStart < content.size()) {
+        size_t lineEnd = lineStart;
+        while (lineEnd < content.size() && content[lineEnd] != '\r' && content[lineEnd] != '\n') {
+            ++lineEnd;
+        }
+        std::string line = content.substr(lineStart, lineEnd - lineStart);
+        if (asciiLowerCopy(line).find(context.query) != std::string::npos) {
+            contentSearchAddMatch(context, relativePath, lineNumber, line);
+            if (context.truncated) {
+                return true;
+            }
+        }
+        if (lineEnd >= content.size()) {
+            break;
+        }
+        if (content[lineEnd] == '\r' && lineEnd + 1 < content.size() &&
+            content[lineEnd + 1] == '\n') {
+            lineEnd += 2;
+        } else {
+            ++lineEnd;
+        }
+        lineStart = lineEnd;
+        ++lineNumber;
+    }
+    return true;
+}
+
+static bool contentSearchRecursive(const std::string &fullDirectory,
+                                   const std::string &relativeDirectory, int depth,
+                                   ContentSearchContext &context, std::string &error)
+{
+    if (contentSearchStopped(context, depth)) {
+        context.truncated = true;
+        return true;
+    }
+    std::string pattern = joinToolPath(fullDirectory, "*");
+    WIN32_FIND_DATAA data;
+    HANDLE findHandle = FindFirstFileA(pattern.c_str(), &data);
+    if (findHandle == INVALID_HANDLE_VALUE) {
+        if (GetLastError() == ERROR_FILE_NOT_FOUND) {
+            return true;
+        }
+        if (depth > 0) {
+            ++context.skipped;
+            return true;
+        }
+        error = "Could not search directory.";
+        return false;
+    }
+
+    DWORD findError = ERROR_NO_MORE_FILES;
+    for (;;) {
+        std::string name = data.cFileName;
+        if (name != "." && name != "..") {
+            if (contentSearchStopped(context, depth)) {
+                context.truncated = true;
+                break;
+            }
+            ++context.visited;
+            if (!isProtectedToolName(name) && lowerCopy(name) != ".git") {
+                std::string fullChild = joinToolPath(fullDirectory, name);
+                std::string relativeChild = joinToolPath(relativeDirectory, name);
+                bool directory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                if (directory) {
+                    if (!isReparseToolEntry(data.dwFileAttributes) &&
+                        !contentSearchRecursive(fullChild, relativeChild, depth + 1,
+                                                context, error)) {
+                        FindClose(findHandle);
+                        return false;
+                    }
+                } else if (!isReparseToolEntry(data.dwFileAttributes) &&
+                           !contentSearchFile(fullChild, relativeChild, context, false, error)) {
+                    FindClose(findHandle);
+                    return false;
+                }
+            }
+        }
+        if (contentSearchStopped(context, depth)) {
+            context.truncated = true;
+            break;
+        }
+        if (!FindNextFileA(findHandle, &data)) {
+            findError = GetLastError();
+            break;
+        }
+    }
+    FindClose(findHandle);
+    if (findError != ERROR_NO_MORE_FILES && !context.truncated) {
+        if (depth > 0) {
+            ++context.skipped;
+            return true;
+        }
+        error = "Could not search directory.";
+        return false;
+    }
+    return true;
+}
+
+static bool contentSearchMatchLess(const ContentSearchMatch &left,
+                                   const ContentSearchMatch &right)
+{
+    if (left.path != right.path) {
+        return left.path < right.path;
+    }
+    return left.line < right.line;
+}
+
+static std::string formatContentSearchResult(ContentSearchContext &context)
+{
+    std::sort(context.matches.begin(), context.matches.end(), contentSearchMatchLess);
+    const size_t resultLimit = 64 * 1024;
+    const size_t notesReserve = 128;
+    std::string result;
+    for (size_t i = 0; i < context.matches.size(); ++i) {
+        char number[32];
+        sprintf(number, "%lu", (unsigned long)context.matches[i].line);
+        std::string entry = context.matches[i].path + ":" + number + ": " +
+                            context.matches[i].snippet + "\n";
+        if (result.size() + entry.size() > resultLimit - notesReserve) {
+            context.truncated = true;
+            break;
+        }
+        result += entry;
+    }
+    if (context.matches.empty()) {
+        result = "(no matches)\n";
+    }
+    if (context.skipped > 0) {
+        result += "(some files were skipped)\n";
+    }
+    if (context.truncated) {
+        result += "(truncated)\n";
+    }
+    return result;
+}
+
+static bool contentSearchPathBlocked(const std::string &path)
+{
+    std::string separated = path;
+    for (size_t i = 0; i < separated.size(); ++i) {
+        if (separated[i] == '/') {
+            separated[i] = '\\';
+        }
+    }
+    size_t start = 0;
+    while (start <= separated.size()) {
+        size_t slash = separated.find('\\', start);
+        std::string segment = slash == std::string::npos ? separated.substr(start) :
+                              separated.substr(start, slash - start);
+        if (isProtectedToolName(segment) || asciiLowerCopy(segment) == ".git") {
+            return true;
+        }
+        if (slash == std::string::npos) {
+            break;
+        }
+        start = slash + 1;
+    }
+    return false;
+}
+
+static bool searchContentTool(const std::string &fullPath, const std::string &relativePath,
+                              const std::string &query, std::string &result,
+                              std::string &error)
+{
+    if (query.empty()) {
+        error = "Search query is required.";
+        return false;
+    }
+    if (query.size() > 256) {
+        error = "Search query is too long (maximum 256 bytes).";
+        return false;
+    }
+    for (size_t i = 0; i < query.size(); ++i) {
+        unsigned char c = (unsigned char)query[i];
+        if (c < 32 || c == 127) {
+            error = "Search query cannot contain control characters.";
+            return false;
+        }
+    }
+    if (contentSearchPathBlocked(relativePath)) {
+        error = "Protected or .git paths are not allowed.";
+        return false;
+    }
+
+    DWORD attributes = GetFileAttributesA(fullPath.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        error = "Path does not exist.";
+        return false;
+    }
+    if (isReparseToolEntry(attributes)) {
+        error = "Reparse points are not allowed.";
+        return false;
+    }
+
+    ContentSearchContext context;
+    context.query = asciiLowerCopy(query);
+    context.visited = 1;
+    if ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        if (!contentSearchRecursive(fullPath, relativePath, 0, context, error)) {
+            return false;
+        }
+    } else if (!contentSearchFile(fullPath, relativePath, context, true, error)) {
+        return false;
+    }
+    result = formatContentSearchResult(context);
+    return true;
+}
+
 static bool copyToolFile(const std::string &sourcePath, const std::string &destinationPath,
                          bool dryRun, std::string &error)
 {
@@ -2123,7 +2425,7 @@ static void printChatHelp()
     printf("  /quit     Quit the harness.\n");
     printf("Use the up and down arrow keys to recall input.\n");
     printColoredText(stdout, CONSOLE_COLOR_HEADING, "File tools: ");
-    printf("list_directory, search_files, file_info, read_file, edit_file,\n");
+    printf("list_directory, search_files, search_content, file_info, read_file, edit_file,\n");
     printf("create_file, move_file, copy_file, create_directory, delete_file, delete_directory,\n");
     printf("get_os_version, run_command (allowlisted compilers from the configuration; no shell).\n");
     printf("File tools and run_command accept dry_run=true to validate without changing files.\n");
@@ -3264,6 +3566,25 @@ static bool executeHarnessTool(const ToolCall &call, const std::string &workspac
         result += ".";
         return true;
     }
+    if (call.name == "search_content") {
+        std::string query;
+        if (!toolArgumentString(call.arguments, "query", query)) {
+            error = "search_content requires query.";
+            return false;
+        }
+        std::string pathArgument;
+        bool pathPresent = false;
+        if (!toolOptionalStringArgument(call.arguments, "path", pathArgument, pathPresent, error)) {
+            return false;
+        }
+        std::string path = pathPresent ? pathArgument : ".";
+        std::string fullPath;
+        std::string relativePath;
+        if (!resolveToolPathWithRelative(path, workspaceRoot, fullPath, relativePath, error)) {
+            return false;
+        }
+        return searchContentTool(fullPath, relativePath, query, result, error);
+    }
     std::string path;
     if (!toolArgumentString(call.arguments, "path", path)) {
         error = "Missing path argument.";
@@ -3432,6 +3753,7 @@ static std::string toolDefinitionsJson(const CompilerToolList &compilerTools)
     std::string tools = "[";
     tools += "{\"type\":\"function\",\"function\":{\"name\":\"list_directory\",\"description\":\"List files and directories using a path relative to the workspace directory. Returns at most 200 sorted entries.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}";
     tools += ",{\"type\":\"function\",\"function\":{\"name\":\"search_files\",\"description\":\"Recursively search file names for a case-insensitive substring. Returns at most 100 workspace-relative matches and skips config files and .git.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"}},\"required\":[\"path\",\"query\"]}}}";
+    tools += ",{\"type\":\"function\",\"function\":{\"name\":\"search_content\",\"description\":\"Recursively search file contents for a literal ASCII case-insensitive substring. Optional path defaults to the workspace root. Returns at most 100 matching lines with path and line number; skips binary, protected, and oversized files.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}}}";
     tools += ",{\"type\":\"function\",\"function\":{\"name\":\"file_info\",\"description\":\"Return the type, size, and basic attributes of a file or directory.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}";
     tools += ",{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read a text file using a path relative to the workspace directory. Local configuration files and agents.md are blocked.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}";
     tools += ",{\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"description\":\"Replace exactly one occurrence of old_string in a text file. For an empty file, use an empty old_string and put initial content in new_string. Line breaks are normalized to CRLF. Set dry_run to true to validate without writing.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_string\":{\"type\":\"string\"},\"new_string\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"old_string\",\"new_string\"]}}}";

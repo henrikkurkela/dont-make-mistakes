@@ -2,3 +2,4 @@ config.xml
 agents.md
 *.exe
 *.o
+dmm_test_*
